@@ -132,6 +132,43 @@ mod manual {
         d.map.center_lat = -90.0;
         export(&d, &data, std::path::Path::new(&format!("{out}/polar_s.png")), Format::Png, 96.0, 90).unwrap();
     }
+
+    #[test]
+    #[ignore]
+    fn arrows_png() {
+        let out = std::env::var("ECARTE_OUT").expect("ECARTE_OUT");
+        let data = Data::embedded_only();
+        let mut d = Document::default();
+        d.title.text = "Flèches et traits".into();
+        d.map.zoom = 3.2;
+        d.map.center_lon = 10.0;
+        d.map.center_lat = 30.0;
+        let g = |lon: f64, lat: f64| Pos::Geo { lon, lat };
+        let mut add = |d: &mut Document, name: &str, stroke: Rgba, fill: Rgba, w: f32, pts: Vec<Pos>, s: bool, e: bool, line: LineStyle, head: ArrowHead, smooth: bool| {
+            let id = d.add_item(name, stroke, fill, w, Kind::Line { pts, arrow_start: s, arrow_end: e, geodesic: false });
+            let it = d.item_mut(id).unwrap();
+            it.line = line;
+            it.head = head;
+            it.smooth = smooth;
+        };
+        add(&mut d, "Flux migratoires", [120, 20, 20, 255], [230, 80, 60, 230], 5.0, vec![g(-5.0, 14.0), g(0.0, 25.0), g(3.0, 40.0), g(5.0, 48.0)], false, true, LineStyle::Solid, ArrowHead::Flow, true);
+        add(&mut d, "Échanges", [30, 60, 160, 255], [0, 0, 0, 0], 3.0, vec![g(30.0, 30.0), g(18.0, 38.0), g(13.0, 50.0)], true, true, LineStyle::Solid, ArrowHead::Triangle, true);
+        add(&mut d, "Route", [20, 120, 40, 255], [0, 0, 0, 0], 3.0, vec![g(40.0, 15.0), g(50.0, 30.0), g(60.0, 22.0), g(70.0, 35.0)], false, true, LineStyle::Dotted, ArrowHead::Open, true);
+        add(&mut d, "Front", [100, 0, 120, 255], [0, 0, 0, 0], 2.5, vec![g(-20.0, 55.0), g(0.0, 60.0), g(20.0, 58.0)], false, false, LineStyle::DashDot, ArrowHead::Triangle, false);
+        add(&mut d, "Tirets", [0, 0, 0, 255], [0, 0, 0, 0], 2.0, vec![g(-30.0, 20.0), g(-15.0, 30.0)], false, true, LineStyle::Dashed, ArrowHead::Triangle, false);
+        let id = d.add_item("Zone", [200, 100, 0, 255], [255, 200, 0, 80], 2.0, Kind::Circle { center: g(25.0, 5.0), radius: 900.0, unit: RadiusUnit::Km });
+        d.item_mut(id).unwrap().line = LineStyle::Dotted;
+        d.legend.visible = true;
+        for it in d.items.clone() {
+            let arrow = matches!(it.kind, Kind::Line { arrow_end: true, .. } | Kind::Line { arrow_start: true, .. });
+            let c = if it.head == ArrowHead::Flow && it.fill[3] > 0 { it.fill } else { it.stroke };
+            d.legend.entries.push((c, it.name.clone()));
+            d.legend.patterns.push(Pattern::Solid);
+            d.legend.syms.push(if matches!(it.kind, Kind::Circle { .. }) { LegendSym::Area } else { LegendSym::Line { style: it.line_style(), width: it.width, arrow, head: it.head } });
+        }
+        export(&d, &data, std::path::Path::new(&format!("{out}/arrows.png")), Format::Png, 96.0, 90).unwrap();
+        export(&d, &data, std::path::Path::new(&format!("{out}/arrows.svg")), Format::Svg, 96.0, 90).unwrap();
+    }
 }
 
 #[cfg(test)]

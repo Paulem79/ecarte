@@ -54,6 +54,75 @@ impl Pattern {
     }
 }
 
+/// Style de trait : plein, tirets, points, tiret-point.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum LineStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+    DashDot,
+}
+
+impl LineStyle {
+    pub const ALL: [LineStyle; 4] = [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted, LineStyle::DashDot];
+    pub fn label(self) -> &'static str {
+        match self {
+            LineStyle::Solid => "Trait plein",
+            LineStyle::Dashed => "Tirets",
+            LineStyle::Dotted => "Points",
+            LineStyle::DashDot => "Tiret-point",
+        }
+    }
+}
+
+/// Forme des pointes de flèche.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum ArrowHead {
+    /// Triangle plein.
+    #[default]
+    Triangle,
+    /// Chevron ouvert (deux traits).
+    Open,
+    /// Flèche de flux : corps épais plein (couleur de remplissage) et large pointe.
+    Flow,
+}
+
+impl ArrowHead {
+    pub const ALL: [ArrowHead; 3] = [ArrowHead::Triangle, ArrowHead::Open, ArrowHead::Flow];
+    pub fn label(self) -> &'static str {
+        match self {
+            ArrowHead::Triangle => "Pointe pleine",
+            ArrowHead::Open => "Pointe ouverte",
+            ArrowHead::Flow => "Flèche de flux (épaisse)",
+        }
+    }
+}
+
+/// Symbole d'une entrée de légende.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub enum LegendSym {
+    /// Rectangle rempli (couleur + motif).
+    #[default]
+    Area,
+    /// Trait ou flèche.
+    Line { style: LineStyle, width: f32, arrow: bool, head: ArrowHead },
+    /// Point rond.
+    Point,
+}
+
+impl LegendSym {
+    pub fn label(self) -> &'static str {
+        match self {
+            LegendSym::Area => "Surface",
+            LegendSym::Line { arrow: false, .. } => "Trait",
+            LegendSym::Line { head: ArrowHead::Flow, .. } => "Flux",
+            LegendSym::Line { .. } => "Flèche",
+            LegendSym::Point => "Point",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum HAlign {
     Left,
@@ -131,6 +200,22 @@ pub struct Item {
     /// Dessiné sous le fond importé (aplats : les traits du fond restent visibles).
     #[serde(default)]
     pub below: bool,
+    /// Style du trait (`dashed` reste lu pour les anciens fichiers).
+    #[serde(default)]
+    pub line: LineStyle,
+    /// Forme des pointes (lignes fléchées).
+    #[serde(default)]
+    pub head: ArrowHead,
+    /// Ligne lissée en courbe passant par ses points.
+    #[serde(default)]
+    pub smooth: bool,
+}
+
+impl Item {
+    /// Style de trait effectif (compatibilité avec l'ancien booléen `dashed`).
+    pub fn line_style(&self) -> LineStyle {
+        if self.line == LineStyle::Solid && self.dashed { LineStyle::Dashed } else { self.line }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -336,10 +421,12 @@ pub struct Legend {
     pub entries: Vec<(Rgba, String)>,
     /// Motif de chaque entrée (même ordre que `entries` ; absent = plein).
     pub patterns: Vec<Pattern>,
+    /// Symbole de chaque entrée (absent = surface).
+    pub syms: Vec<LegendSym>,
 }
 impl Default for Legend {
     fn default() -> Self {
-        Legend { visible: false, title: "Légende".into(), corner: Corner::BottomRight, size: 15.0, entries: vec![], patterns: vec![] }
+        Legend { visible: false, title: "Légende".into(), corner: Corner::BottomRight, size: 15.0, entries: vec![], patterns: vec![], syms: vec![] }
     }
 }
 
@@ -375,7 +462,7 @@ impl Document {
     pub fn add_item(&mut self, name: &str, stroke: Rgba, fill: Rgba, width: f32, kind: Kind) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
-        self.items.push(Item { id, name: format!("{name} {id}"), visible: true, stroke, fill, width, dashed: false, kind, pattern: Pattern::Solid, below: false });
+        self.items.push(Item { id, name: format!("{name} {id}"), visible: true, stroke, fill, width, dashed: false, kind, pattern: Pattern::Solid, below: false, line: LineStyle::Solid, head: ArrowHead::Triangle, smooth: false });
         id
     }
 

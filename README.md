@@ -29,6 +29,13 @@ Linux et Windows natifs.
 - Éléments : texte (rotation, halo), points (6 formes), cercles en km ou px, lignes et flèches
   (grand cercle optionnel ; coupure correcte à l'antiméridien et aux zones masquées), rectangles,
   polygones, polylignes ; ordre, visibilité, duplication, annuler/rétablir.
+- Tracés fléchés : outil **Flèche** (A, glisser) et **Flèche courbe** (F, clics puis double-clic :
+  courbe lissée passant par les points). Pointe pleine, ouverte ou **flèche de flux** épaisse
+  (corps rempli, largeur = 2,5 × l'épaisseur), au début et/ou à la fin. Style de trait : plein,
+  tirets, points, tiret-point (aussi pour cercles, rectangles et polygones). « Courbe lissée »
+  s'active aussi sur une polyligne existante.
+- Légende : chaque entrée est une surface (avec motif), un trait, une flèche, un flux ou un point ;
+  **Depuis la carte** ajoute pays coloriés, aplats, traits et flèches.
 - Villes : outil **Ville** (touche V) : recherche parmi 243 villes intégrées ou saisie libre de
   coordonnées, puis point nommé placé sur la carte.
 - Fichiers `.ecarte` (JSON, le fond importé y est inclus). Export PNG/JPG jusqu'à 600 dpi, SVG vectoriel.
@@ -36,7 +43,7 @@ Linux et Windows natifs.
   enregistrées (« • » dans le titre de la fenêtre).
 
 Raccourcis : molette = zoom vers le curseur ; ✋/clic milieu = déplacer ; flèches = déplacer la
-carte (ou l'élément sélectionné, Maj = ×10) ; S H T P C L A R G M V K B = outils ;
+carte (ou l'élément sélectionné, Maj = ×10) ; S H T P C L A F R G M V K B = outils ;
 Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Maj+S, Ctrl+E (exporter), Ctrl+I (importer un fond), Ctrl+D
 (dupliquer), Ctrl+Z/Y, Suppr, Échap.
 
@@ -63,7 +70,7 @@ motif choisis. L'aplat est posé **sous** le fond : ses traits et ses noms reste
 - **Refermer** (px) : referme les petites coupures des traits si l'aplat « fuit » (frontières en
   pointillés…) ; Ctrl+Z annule.
 - Les aplats sont géographiques (ils suivent la carte) : calez le fond avant de les poser.
-- **Légende > Depuis les pays coloriés et aplats** crée les entrées avec leurs motifs.
+- **Légende > Depuis la carte** crée les entrées avec leurs motifs.
 
 ## Compiler
 

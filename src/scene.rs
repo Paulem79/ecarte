@@ -904,8 +904,10 @@ fn route(view: &View, pts: &[Pos], geodesic: bool) -> Vec<Vec<P>> {
     for (i, pos) in pts.iter().enumerate() {
         match *pos {
             Pos::Page { x, y } => {
-                prev = None;
-                flush(&mut cur, &mut runs);
+                // Passage géo → page : nouveau tronçon ; page → page : même tronçon.
+                if prev.take().is_some() {
+                    flush(&mut cur, &mut runs);
+                }
                 cur.push([x, y]);
             }
             Pos::Geo { lon, lat } => {
@@ -965,9 +967,7 @@ pub fn item_shape(view: &View, item: &Item) -> Option<Shape> {
             (RadiusUnit::Km, Pos::Geo { lon, lat }) => Shape::Poly(km_circle(view, *lon, *lat, *radius as f64), true),
             _ => Shape::Pt(view.pos_to_page(center)?, *radius),
         },
-        Kind::Line { pts, geodesic, .. } => {
-            Shape::Poly(route(view, pts, *geodesic).into_iter().flatten().collect(), false)
-        }
+        Kind::Line { .. } => Shape::Poly(line_runs(view, item).into_iter().flatten().collect(), false),
         Kind::Rect { a, b } => {
             let (a, b) = (view.pos_to_page(a)?, view.pos_to_page(b)?);
             Shape::Poly(vec![a, [b[0], a[1]], b, [a[0], b[1]]], true)
@@ -1209,11 +1209,239 @@ fn item_prims(view: &View, it: &Item, out: &mut Vec<Prim>) {
     item_prims_inner(view, it, out);
     if matches!(it.kind, Kind::Circle { .. } | Kind::Rect { .. } | Kind::Polygon { .. }) {
         patternize(out, from, it.pattern);
+        let style = it.line_style();
+        if matches!(style, LineStyle::Dotted | LineStyle::DashDot) {
+            let tail = out.split_off(from);
+            for p in tail {
+                match p {
+                    Prim::Path { rings, closed, fill, stroke: Some(st) } if st.color == it.stroke && st.width == it.width => {
+                        if fill.is_some() {
+                            out.push(Prim::Path { rings: rings.clone(), closed, fill, stroke: None });
+                        }
+                        for r in &rings {
+                            styled_stroke(r, closed, style, it.stroke, it.width, out);
+                        }
+                    }
+                    Prim::Circle { c, r, fill, stroke: Some(st) } if st.color == it.stroke && st.width == it.width => {
+                        if fill.is_some() {
+                            out.push(Prim::Circle { c, r, fill, stroke: None });
+                        }
+                        let ring: Vec<P> = (0..96)
+                            .map(|i| {
+                                let a = i as f32 / 96.0 * std::f32::consts::TAU;
+                                [c[0] + r * a.cos(), c[1] + r * a.sin()]
+                            })
+                            .collect();
+                        styled_stroke(&ring, true, style, it.stroke, it.width, out);
+                    }
+                    other => out.push(other),
+                }
+            }
+        }
     }
 }
 
+/// Tracé d'une ligne en pixels de page : lissé (courbe passant par les points) ou routé.
+pub fn line_runs(view: &View, it: &Item) -> Vec<Vec<P>> {
+    let Kind::Line { pts, geodesic, .. } = &it.kind else { return vec![] };
+    if it.smooth && pts.len() >= 3 {
+        if let Some(c) = pts.iter().map(|p| view.pos_to_page(p)).collect::<Option<Vec<P>>>() {
+            return vec![catmull_rom(&c, 14)];
+        }
+    }
+    route(view, pts, *geodesic).into_iter().filter(|r| r.len() >= 2).collect()
+}
+
+/// Courbe de Catmull-Rom (centripète) passant par tous les points.
+pub fn catmull_rom(c: &[P], steps: usize) -> Vec<P> {
+    let n = c.len();
+    if n < 3 {
+        return c.to_vec();
+    }
+    let at = |i: isize| -> P {
+        if i < 0 {
+            [2.0 * c[0][0] - c[1][0], 2.0 * c[0][1] - c[1][1]]
+        } else if i as usize >= n {
+            [2.0 * c[n - 1][0] - c[n - 2][0], 2.0 * c[n - 1][1] - c[n - 2][1]]
+        } else {
+            c[i as usize]
+        }
+    };
+    let knot = |a: P, b: P| ((b[0] - a[0]).hypot(b[1] - a[1])).sqrt().max(1e-4);
+    let mut out = vec![c[0]];
+    for i in 0..n - 1 {
+        let (p0, p1, p2, p3) = (at(i as isize - 1), c[i], c[i + 1], at(i as isize + 2));
+        let t0 = 0.0;
+        let t1 = t0 + knot(p0, p1);
+        let t2 = t1 + knot(p1, p2);
+        let t3 = t2 + knot(p2, p3);
+        for k in 1..=steps {
+            let t = t1 + (t2 - t1) * k as f32 / steps as f32;
+            let l = |a: P, b: P, ta: f32, tb: f32| -> P {
+                let (u, v) = ((tb - t) / (tb - ta), (t - ta) / (tb - ta));
+                [a[0] * u + b[0] * v, a[1] * u + b[1] * v]
+            };
+            let a1 = l(p0, p1, t0, t1);
+            let a2 = l(p1, p2, t1, t2);
+            let a3 = l(p2, p3, t2, t3);
+            let b1 = l(a1, a2, t0, t2);
+            let b2 = l(a2, a3, t1, t3);
+            out.push(l(b1, b2, t1, t2));
+        }
+    }
+    out
+}
+
+fn cum_len(pts: &[P]) -> Vec<f32> {
+    let mut c = vec![0.0];
+    for w in pts.windows(2) {
+        let l = c[c.len() - 1] + (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        c.push(l);
+    }
+    c
+}
+
+fn point_at(pts: &[P], cum: &[f32], d: f32) -> P {
+    let i = cum.partition_point(|&x| x < d).clamp(1, pts.len() - 1);
+    let seg = (cum[i] - cum[i - 1]).max(1e-6);
+    let t = ((d - cum[i - 1]) / seg).clamp(0.0, 1.0);
+    [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t]
+}
+
+/// Portion de la polyligne entre les abscisses curvilignes `d0` et `d1`.
+fn sub_path(pts: &[P], cum: &[f32], d0: f32, d1: f32) -> Vec<P> {
+    let mut v = vec![point_at(pts, cum, d0)];
+    for (i, p) in pts.iter().enumerate() {
+        if cum[i] > d0 && cum[i] < d1 {
+            v.push(*p);
+        }
+    }
+    v.push(point_at(pts, cum, d1));
+    v
+}
+
+/// Raccourcit la polyligne de `len` à sa fin ; renvoie (nouvelle fin, direction de la pointe).
+fn trim_end(run: &mut Vec<P>, len: f32) -> Option<(P, P)> {
+    let cum = cum_len(run);
+    let total = *cum.last()?;
+    if total < 1e-3 {
+        return None;
+    }
+    let tip = *run.last()?;
+    let len = len.min(total * 0.85);
+    let base = point_at(run, &cum, total - len);
+    *run = sub_path(run, &cum, 0.0, total - len);
+    Some((base, tip))
+}
+
+/// Trait à motif (points, tiret-point) dessiné en géométrie : identique à l'écran et à l'export.
+fn styled_stroke(ring: &[P], closed: bool, style: LineStyle, color: Rgba, w: f32, out: &mut Vec<Prim>) {
+    let mut pts = ring.to_vec();
+    if closed && pts.len() > 2 {
+        pts.push(pts[0]);
+    }
+    if pts.len() < 2 {
+        return;
+    }
+    let cum = cum_len(&pts);
+    let total = cum[cum.len() - 1];
+    let w = w.max(0.5);
+    let dot_r = (w * 0.65).max(0.9);
+    match style {
+        LineStyle::Dotted => {
+            let step = w * 2.4 + 2.0;
+            let n = ((total / step).round() as usize).max(1);
+            let step = total / n as f32;
+            let count = if closed { n } else { n + 1 };
+            for k in 0..count {
+                out.push(Prim::Circle { c: point_at(&pts, &cum, k as f32 * step), r: dot_r, fill: Some(color), stroke: None });
+            }
+        }
+        _ => {
+            let (dash, gap) = (w * 4.0 + 5.0, w * 1.6 + 2.5);
+            let period = dash + 2.0 * gap;
+            let mut d = 0.0;
+            let mut dashes = Vec::new();
+            while d < total {
+                dashes.push(sub_path(&pts, &cum, d, (d + dash).min(total)));
+                let dot = d + dash + gap;
+                if dot < total {
+                    out.push(Prim::Circle { c: point_at(&pts, &cum, dot), r: dot_r, fill: Some(color), stroke: None });
+                }
+                d += period;
+            }
+            out.push(Prim::Path { rings: dashes, closed: false, fill: None, stroke: Some(Stroke { color, width: w, dashed: false }) });
+        }
+    }
+}
+
+/// Flèche de flux : ruban de largeur `bw` le long de `run`, pointes larges aux extrémités demandées.
+fn flow_ribbon(run: &[P], bw: f32, start: bool, end: bool) -> Option<Vec<P>> {
+    let total = *cum_len(run).last()?;
+    if total < 1e-3 {
+        return None;
+    }
+    let mut hl = bw * 1.6;
+    let heads = start as u8 + end as u8;
+    if heads > 0 {
+        hl = hl.min(total * 0.45 / heads as f32);
+    }
+    let hw = bw * 1.15;
+    let mut r = run.to_vec();
+    let mut end_head = None;
+    let mut start_head = None;
+    if end {
+        end_head = trim_end(&mut r, hl);
+    }
+    if start {
+        r.reverse();
+        start_head = trim_end(&mut r, hl);
+        r.reverse();
+    }
+    r.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-3);
+    let n = r.len();
+    if n < 2 {
+        return None;
+    }
+    let normal = |a: P, b: P| -> P {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = dx.hypot(dy).max(1e-6);
+        [-dy / l, dx / l]
+    };
+    let h = bw / 2.0;
+    let norms: Vec<P> = (0..n).map(|i| normal(r[i.saturating_sub(1)], r[(i + 1).min(n - 1)])).collect();
+    let mut poly: Vec<P> = (0..n).map(|i| [r[i][0] + norms[i][0] * h, r[i][1] + norms[i][1] * h]).collect();
+    if let Some((base, tip)) = end_head {
+        let m = normal(base, tip);
+        poly.push([base[0] + m[0] * hw, base[1] + m[1] * hw]);
+        poly.push(tip);
+        poly.push([base[0] - m[0] * hw, base[1] - m[1] * hw]);
+    }
+    for i in (0..n).rev() {
+        poly.push([r[i][0] - norms[i][0] * h, r[i][1] - norms[i][1] * h]);
+    }
+    if let Some((base, tip)) = start_head {
+        // `trim_end` a été appliqué au tracé inversé : la normale est à retourner.
+        let m = normal(tip, base);
+        poly.push([base[0] - m[0] * hw, base[1] - m[1] * hw]);
+        poly.push(tip);
+        poly.push([base[0] + m[0] * hw, base[1] + m[1] * hw]);
+    }
+    Some(poly)
+}
+
+fn open_head(tip: P, base: P, w: f32) -> Vec<P> {
+    let m = {
+        let (dx, dy) = (tip[0] - base[0], tip[1] - base[1]);
+        let l = dx.hypot(dy).max(1e-6);
+        [-dy / l, dx / l]
+    };
+    let hw = (tip[0] - base[0]).hypot(tip[1] - base[1]) * 0.75 + w * 0.3;
+    vec![[base[0] + m[0] * hw, base[1] + m[1] * hw], tip, [base[0] - m[0] * hw, base[1] - m[1] * hw]]
+}
+
 fn item_prims_inner(view: &View, it: &Item, mut out: &mut Vec<Prim>) {
-    let stroke = if it.width > 0.0 && it.stroke[3] > 0 { Some(Stroke { color: it.stroke, width: it.width, dashed: it.dashed }) } else { None };
+    let stroke = if it.width > 0.0 && it.stroke[3] > 0 { Some(Stroke { color: it.stroke, width: it.width, dashed: it.line_style() == LineStyle::Dashed }) } else { None };
     let fill = if it.fill[3] > 0 { Some(it.fill) } else { None };
     let halo = Some([255, 255, 255, 210]);
     match &it.kind {
@@ -1271,40 +1499,64 @@ fn item_prims_inner(view: &View, it: &Item, mut out: &mut Vec<Prim>) {
                 }
             }
         },
-        Kind::Line { pts, arrow_start, arrow_end, geodesic } => {
-            let mut runs: Vec<Vec<P>> = route(view, pts, *geodesic)
-                .into_iter()
-                .filter(|r| r.len() >= 2)
-                .collect();
+        Kind::Line { arrow_start, arrow_end, .. } => {
+            let mut runs = line_runs(view, it);
             if runs.is_empty() {
+                return;
+            }
+            let last = runs.len() - 1;
+            if it.head == ArrowHead::Flow {
+                let bw = (it.width * 2.5).max(5.0);
+                let body = if it.fill[3] > 0 { it.fill } else { it.stroke };
+                let outline = if it.fill[3] > 0 && it.stroke[3] > 0 { Some(Stroke { color: it.stroke, width: 1.2, dashed: it.line_style() == LineStyle::Dashed }) } else { None };
+                for (i, r) in runs.iter().enumerate() {
+                    if let Some(poly) = flow_ribbon(r, bw, *arrow_start && i == 0, *arrow_end && i == last) {
+                        out.push(Prim::Path { rings: vec![poly], closed: true, fill: Some(body), stroke: outline });
+                    }
+                }
                 return;
             }
             let hl = (it.width * 4.5).max(12.0);
             let mut heads = Vec::new();
+            let open = it.head == ArrowHead::Open;
+            let trim = if open { it.width * 0.6 } else { hl * 0.7 };
             if *arrow_end {
-                let n = runs.last().unwrap().len();
-                let tip = runs.last().unwrap()[n - 1];
-                let from = runs.last().unwrap()[n - 2];
-                if let Some((h, short)) = arrow_head(tip, from, hl) {
-                    heads.push(h);
-                    runs.last_mut().unwrap()[n - 1] = short;
+                let tip = *runs[last].last().unwrap();
+                let mut probe = runs[last].clone();
+                if let Some((base, _)) = trim_end(&mut probe, hl) {
+                    heads.push((tip, base));
+                    trim_end(&mut runs[last], trim);
                 }
             }
             if *arrow_start {
-                let first = runs.first().unwrap();
-                if let Some((h, short)) = arrow_head(first[0], first[1], hl) {
-                    heads.push(h);
-                    runs.first_mut().unwrap()[0] = short;
+                let tip = runs[0][0];
+                let mut probe: Vec<P> = runs[0].iter().rev().copied().collect();
+                if let Some((base, _)) = trim_end(&mut probe, hl) {
+                    heads.push((tip, base));
+                    runs[0].reverse();
+                    trim_end(&mut runs[0], trim);
+                    runs[0].reverse();
                 }
             }
-            out.push(Prim::Path { rings: runs, closed: false, fill: None, stroke });
-            for h in heads {
-                out.push(Prim::Path {
-                    rings: vec![h],
-                    closed: true,
-                    fill: Some(it.stroke),
-                    stroke: Some(Stroke { color: it.stroke, width: 1.0, dashed: false }),
-                });
+            match it.line_style() {
+                s @ (LineStyle::Dotted | LineStyle::DashDot) if it.width > 0.0 && it.stroke[3] > 0 => {
+                    for r in &runs {
+                        styled_stroke(r, false, s, it.stroke, it.width, out);
+                    }
+                }
+                _ => out.push(Prim::Path { rings: runs, closed: false, fill: None, stroke }),
+            }
+            for (tip, base) in heads {
+                if open {
+                    out.push(Prim::Path {
+                        rings: vec![open_head(tip, base, it.width)],
+                        closed: false,
+                        fill: None,
+                        stroke: Some(Stroke { color: it.stroke, width: it.width.max(1.0), dashed: false }),
+                    });
+                } else if let Some((h, _)) = arrow_head(tip, base, hl) {
+                    out.push(Prim::Path { rings: vec![h], closed: true, fill: Some(it.stroke), stroke: None });
+                }
             }
         }
         Kind::Polygon { pts, holes } if pts.iter().chain(holes.iter().flatten()).all(|p| matches!(p, Pos::Geo { .. })) => {
@@ -1401,9 +1653,11 @@ fn legend(view: &View, doc: &Document, out: &mut Vec<Prim>) {
     }
     let s = lg.size;
     let row = s + 8.0;
+    // Symboles plus longs dès qu'un trait figure dans la légende (tirets, points visibles).
+    let sw = if lg.syms.iter().any(|y| matches!(y, LegendSym::Line { .. })) { s * 2.6 } else { s * 1.4 };
     let mut tw = text_width(&lg.title, s * 1.1);
     for (_, t) in &lg.entries {
-        tw = tw.max(text_width(t, s) + s * 2.0);
+        tw = tw.max(text_width(t, s) + sw + 8.0);
     }
     let rows = lg.entries.len() as f32 + if lg.title.is_empty() { 0.0 } else { 1.0 };
     let (w, h) = (tw + 24.0, rows * row + 14.0);
@@ -1420,12 +1674,37 @@ fn legend(view: &View, doc: &Document, out: &mut Vec<Prim>) {
     }
     for (i, (c, t)) in lg.entries.iter().enumerate() {
         let pat = lg.patterns.get(i).copied().unwrap_or_default();
-        let r = [o[0] + 12.0, y - s / 2.0, s * 1.4, s];
-        let from = out.len();
-        out.push(rect_prim(r, Some(*c), None));
-        patternize(out, from, pat);
-        out.push(rect_prim(r, None, Some(Stroke { color: [60, 60, 60, 255], width: 0.8, dashed: false })));
-        out.push(text([o[0] + 12.0 + s * 1.4 + 8.0, y], t, s, [20, 20, 20, 255], HAlign::Left));
+        let r = [o[0] + 12.0, y - s / 2.0, sw, s];
+        match lg.syms.get(i).copied().unwrap_or_default() {
+            LegendSym::Area => {
+                let from = out.len();
+                out.push(rect_prim(r, Some(*c), None));
+                patternize(out, from, pat);
+                out.push(rect_prim(r, None, Some(Stroke { color: [60, 60, 60, 255], width: 0.8, dashed: false })));
+            }
+            LegendSym::Point => {
+                out.push(Prim::Circle { c: [r[0] + r[2] / 2.0, y], r: s * 0.32, fill: Some(*c), stroke: Some(Stroke { color: [40, 40, 40, 255], width: 1.0, dashed: false }) });
+            }
+            LegendSym::Line { style, width, arrow, head } => {
+                let it = Item {
+                    id: 0,
+                    name: String::new(),
+                    visible: true,
+                    stroke: *c,
+                    fill: [0, 0, 0, 0],
+                    width: width.min(s * 0.35),
+                    dashed: false,
+                    kind: Kind::Line { pts: vec![Pos::Page { x: r[0], y }, Pos::Page { x: r[0] + r[2], y }], arrow_start: false, arrow_end: arrow, geodesic: false },
+                    pattern: Pattern::Solid,
+                    below: false,
+                    line: style,
+                    head,
+                    smooth: false,
+                };
+                item_prims(view, &it, out);
+            }
+        }
+        out.push(text([o[0] + 12.0 + sw + 8.0, y], t, s, [20, 20, 20, 255], HAlign::Left));
         y += row;
     }
 }
@@ -1712,6 +1991,9 @@ mod tests {
             dashed: false,
             pattern: Pattern::Solid,
             below: false,
+            line: LineStyle::Solid,
+            head: ArrowHead::Triangle,
+            smooth: false,
             kind: Kind::Line {
                 pts: vec![Pos::Geo { lon: 170.0, lat: 0.0 }, Pos::Geo { lon: -170.0, lat: 0.0 }],
                 arrow_start: false,
@@ -1756,6 +2038,9 @@ mod tests {
             dashed: false,
             pattern: Pattern::Solid,
             below: false,
+            line: LineStyle::Solid,
+            head: ArrowHead::Triangle,
+            smooth: false,
             kind: Kind::Line {
                 pts: vec![
                     Pos::Geo { lon: -20.0, lat: 0.0 },
@@ -1943,7 +2228,7 @@ mod handle_tests {
     fn resizing_does_not_move_the_item() {
         let d = Document::default();
         let v = View::new(&d);
-        let line = Item { id: 1, name: "f".into(), visible: true, stroke: [0; 4], fill: [0; 4], width: 3.0, dashed: false, pattern: Pattern::Solid, below: false, kind: Kind::Line { pts: vec![pg(100.0, 100.0), pg(300.0, 200.0)], arrow_start: false, arrow_end: true, geodesic: false } };
+        let line = Item { id: 1, name: "f".into(), visible: true, stroke: [0; 4], fill: [0; 4], width: 3.0, dashed: false, pattern: Pattern::Solid, below: false, line: LineStyle::Solid, head: ArrowHead::Triangle, smooth: false, kind: Kind::Line { pts: vec![pg(100.0, 100.0), pg(300.0, 200.0)], arrow_start: false, arrow_end: true, geodesic: false } };
         let hs = handles(&v, &line);
         assert_eq!(hs.len(), 2);
         let out = apply_handle(&v, &line, HandleKind::Vertex(1), [400.0, 250.0]);

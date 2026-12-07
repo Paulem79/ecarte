@@ -24,6 +24,8 @@ enum Tool {
     Line,
     Arrow,
     Polyline,
+    /// Flèche courbe : clics, lissée.
+    CurveArrow,
     Rect,
     Polygon,
     Capital,
@@ -38,7 +40,7 @@ enum Tool {
 }
 
 impl Tool {
-    const ALL: [(Tool, &'static str, &'static str); 14] = [
+    const ALL: [(Tool, &'static str, &'static str); 15] = [
         (Tool::Select, "⬉", "Sélection / déplacer (S)"),
         (Tool::Pan, "✋", "Déplacer la carte (molette = zoom) (H)"),
         (Tool::Text, "T", "Texte (T)"),
@@ -47,6 +49,7 @@ impl Tool {
         (Tool::Line, "╱", "Ligne : glisser (L)"),
         (Tool::Arrow, "➚", "Flèche : glisser (A)"),
         (Tool::Polyline, "〰", "Polyligne : clics, double-clic pour finir"),
+        (Tool::CurveArrow, "↝", "Flèche courbe : clics, double-clic pour finir (F)"),
         (Tool::Rect, "▭", "Rectangle : glisser (R)"),
         (Tool::Polygon, "⬠", "Polygone : clics, double-clic pour finir (G)"),
         (Tool::Capital, "", "Capitale d'un pays : clic sur le pays (M)"),
@@ -210,6 +213,8 @@ pub struct EcarteApp {
     cur_width: f32,
     paint_color: Rgba,
     paint_pattern: Pattern,
+    cur_line: LineStyle,
+    cur_head: ArrowHead,
     /// Outil aplat : coupures des traits refermées (px de l'image).
     fill_gap: u32,
     cap_with_name: bool,
@@ -275,6 +280,8 @@ impl EcarteApp {
             cur_width: 3.0,
             paint_color: [230, 160, 70, 255],
             paint_pattern: Pattern::Solid,
+            cur_line: LineStyle::Solid,
+            cur_head: ArrowHead::Triangle,
             fill_gap: 1,
             cap_with_name: true,
             city_open: false,
@@ -654,6 +661,18 @@ impl EcarteApp {
         });
     }
 
+    /// Style de trait / pointe / lissage choisis dans la barre d'outils pour un nouvel élément.
+    fn apply_line_defaults(&mut self, id: u32, tool: Tool) {
+        let (line, head) = (self.cur_line, self.cur_head);
+        if let Some(it) = self.doc.item_mut(id) {
+            it.line = line;
+            if matches!(tool, Tool::Arrow | Tool::CurveArrow) {
+                it.head = head;
+            }
+            it.smooth = tool == Tool::CurveArrow;
+        }
+    }
+
     fn style_for_new(&self) -> (Rgba, Rgba, f32) {
         (self.cur_stroke, self.cur_fill, self.cur_width)
     }
@@ -686,6 +705,22 @@ fn pattern_combo(ui: &mut egui::Ui, id: &str, p: &mut Pattern) {
     egui::ComboBox::from_id_salt(id).selected_text(p.label()).width(150.0).show_ui(ui, |ui| {
         for q in Pattern::ALL {
             ui.selectable_value(p, q, q.label());
+        }
+    });
+}
+
+fn line_style_combo(ui: &mut egui::Ui, id: &str, v: &mut LineStyle) {
+    egui::ComboBox::from_id_salt(id).selected_text(v.label()).width(150.0).show_ui(ui, |ui| {
+        for q in LineStyle::ALL {
+            ui.selectable_value(v, q, q.label());
+        }
+    });
+}
+
+fn head_combo(ui: &mut egui::Ui, id: &str, v: &mut ArrowHead) {
+    egui::ComboBox::from_id_salt(id).selected_text(v.label()).width(150.0).show_ui(ui, |ui| {
+        for q in ArrowHead::ALL {
+            ui.selectable_value(v, q, q.label());
         }
     });
 }
@@ -993,8 +1028,9 @@ impl EcarteApp {
         ui.text_edit_singleline(&mut it.name);
         let is_text = matches!(it.kind, Kind::Text { .. });
         rgba_edit(ui, if is_text { "Couleur du texte" } else { "Contour" }, if is_text { &mut it.fill } else { &mut it.stroke });
-        if !is_text && !matches!(it.kind, Kind::Line { .. }) {
-            rgba_edit(ui, "Remplissage", &mut it.fill);
+        let flow = matches!(it.kind, Kind::Line { .. }) && it.head == ArrowHead::Flow;
+        if !is_text && (!matches!(it.kind, Kind::Line { .. }) || flow) {
+            rgba_edit(ui, if flow { "Corps de la flèche (transparent = couleur du contour)" } else { "Remplissage" }, &mut it.fill);
         }
         if matches!(it.kind, Kind::Circle { .. } | Kind::Rect { .. } | Kind::Polygon { .. }) {
             ui.horizontal(|ui| {
@@ -1005,7 +1041,17 @@ impl EcarteApp {
         }
         if !is_text {
             ui.add(egui::Slider::new(&mut it.width, 0.0..=20.0).text("épaisseur"));
-            ui.checkbox(&mut it.dashed, "Pointillé");
+            if !matches!(it.kind, Kind::Point { .. }) {
+                let mut ls = it.line_style();
+                ui.horizontal(|ui| {
+                    ui.label("Trait");
+                    line_style_combo(ui, "itline", &mut ls);
+                });
+                if ls != it.line_style() {
+                    it.line = ls;
+                    it.dashed = false;
+                }
+            }
         }
         match &mut it.kind {
             Kind::Text { pos, text, size, bold, italic, rot, halo, align } => {
@@ -1048,7 +1094,16 @@ impl EcarteApp {
                     ui.checkbox(arrow_start, "Flèche début");
                     ui.checkbox(arrow_end, "Flèche fin");
                 });
-                ui.checkbox(geodesic, "Grand cercle (géodésique)");
+                ui.horizontal(|ui| {
+                    ui.label("Pointe");
+                    head_combo(ui, "ithead", &mut it.head);
+                });
+                if it.head == ArrowHead::Flow {
+                    ui.small("Largeur du flux = 2,5 × l'épaisseur.");
+                }
+                ui.add_enabled(pts.len() >= 3, egui::Checkbox::new(&mut it.smooth, "Courbe lissée"))
+                    .on_disabled_hover_text("Il faut au moins 3 points (outil Flèche courbe ou Polyligne).");
+                ui.add_enabled(!it.smooth || pts.len() < 3, egui::Checkbox::new(geodesic, "Grand cercle (géodésique)"));
                 for (i, p) in pts.iter_mut().enumerate() {
                     pos_edit(ui, &format!("Point {}", i + 1), p);
                 }
@@ -1079,15 +1134,38 @@ impl EcarteApp {
         ui.add(egui::Slider::new(&mut lg.size, 8.0..=40.0).text("taille"));
         let mut del = None;
         lg.patterns.resize(lg.entries.len(), Pattern::Solid);
+        lg.syms.resize(lg.entries.len(), LegendSym::Area);
+        let line_sym = |arrow: bool, head: ArrowHead| LegendSym::Line { style: LineStyle::Solid, width: 3.0, arrow, head };
         for (i, (c, t)) in lg.entries.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 color_btn(ui, c);
-                let p = &mut lg.patterns[i];
-                egui::ComboBox::from_id_salt(("lgpat", i)).selected_text(p.label()).width(110.0).show_ui(ui, |ui| {
-                    for q in Pattern::ALL {
-                        ui.selectable_value(p, q, q.label());
+                let sym = &mut lg.syms[i];
+                egui::ComboBox::from_id_salt(("lgsym", i)).selected_text(sym.label()).width(70.0).show_ui(ui, |ui| {
+                    let cur = *sym;
+                    for (q, lab) in [
+                        (LegendSym::Area, "Surface"),
+                        (line_sym(false, ArrowHead::Triangle), "Trait"),
+                        (line_sym(true, ArrowHead::Triangle), "Flèche"),
+                        (line_sym(true, ArrowHead::Flow), "Flux"),
+                        (LegendSym::Point, "Point"),
+                    ] {
+                        if ui.selectable_label(cur.label() == q.label(), lab).clicked() {
+                            *sym = q;
+                        }
                     }
                 });
+                match sym {
+                    LegendSym::Area => {
+                        let p = &mut lg.patterns[i];
+                        egui::ComboBox::from_id_salt(("lgpat", i)).selected_text(p.label()).width(110.0).show_ui(ui, |ui| {
+                            for q in Pattern::ALL {
+                                ui.selectable_value(p, q, q.label());
+                            }
+                        });
+                    }
+                    LegendSym::Line { style, .. } => line_style_combo(ui, &format!("lgls{i}"), style),
+                    LegendSym::Point => {}
+                }
                 ui.add(egui::TextEdit::singleline(t).desired_width(130.0));
                 if ui.small_button("x").clicked() {
                     del = Some(i);
@@ -1097,12 +1175,15 @@ impl EcarteApp {
         if let Some(i) = del {
             lg.entries.remove(i);
             lg.patterns.remove(i);
+            lg.syms.remove(i);
         }
         ui.horizontal(|ui| {
             if ui.button("+ Entrée").clicked() {
                 lg.entries.push(([200, 60, 60, 255], "Nouvelle entrée".into()));
+                lg.patterns.push(Pattern::Solid);
+                lg.syms.push(LegendSym::Area);
             }
-            if ui.button("Depuis les pays coloriés et aplats").clicked() {
+            if ui.button("Depuis la carte").on_hover_text("Ajoute les pays coloriés, les aplats, les traits et les flèches qui ne sont pas encore dans la légende").clicked() {
                 let mut seen: Vec<(Rgba, Pattern)> = vec![];
                 let m = &doc.map;
                 let from_countries = m.country_colors.iter().map(|(iso, c)| (*c, m.country_patterns.get(iso).copied().unwrap_or_default()));
@@ -1113,9 +1194,21 @@ impl EcarteApp {
                     }
                 }
                 for (c, p) in seen {
-                    if !lg.entries.iter().zip(&lg.patterns).any(|((k, _), q)| *k == c && *q == p) {
+                    if !lg.entries.iter().zip(&lg.patterns).zip(&lg.syms).any(|(((k, _), q), y)| *k == c && *q == p && *y == LegendSym::Area) {
                         lg.entries.push((c, "À nommer".into()));
                         lg.patterns.push(p);
+                        lg.syms.push(LegendSym::Area);
+                    }
+                }
+                for it in doc.items.iter().filter(|i| i.visible) {
+                    let Kind::Line { arrow_start, arrow_end, .. } = &it.kind else { continue };
+                    let arrow = *arrow_start || *arrow_end;
+                    let c = if it.head == ArrowHead::Flow && arrow && it.fill[3] > 0 { it.fill } else { it.stroke };
+                    let sym = LegendSym::Line { style: it.line_style(), width: it.width, arrow, head: if arrow { it.head } else { ArrowHead::Triangle } };
+                    if !lg.entries.iter().zip(&lg.syms).any(|((k, _), y)| *k == c && *y == sym) {
+                        lg.entries.push((c, it.name.clone()));
+                        lg.patterns.push(Pattern::Solid);
+                        lg.syms.push(sym);
                     }
                 }
                 lg.visible = true;
@@ -1357,6 +1450,7 @@ impl EcarteApp {
                         };
                         let fill = if matches!(tool, Tool::Line | Tool::Arrow) { [0, 0, 0, 0] } else { fill };
                         let id = self.doc.add_item(name, stroke, fill, w, kind);
+                        self.apply_line_defaults(id, tool);
                         self.selected = Some(id);
                         self.drag = Drag::Create { id, start };
                     }
@@ -1471,7 +1565,7 @@ impl EcarteApp {
                         self.selected = Some(id);
                         self.tab = Tab::Items;
                     }
-                    Tool::Polyline | Tool::Polygon => {
+                    Tool::Polyline | Tool::Polygon | Tool::CurveArrow => {
                         if resp.secondary_clicked() || resp.double_clicked() {
                             self.finish_draft(tool, stroke, fill, w);
                         } else if resp.clicked() {
@@ -1578,7 +1672,7 @@ impl EcarteApp {
             if redo {
                 self.do_redo();
             }
-            if enter && matches!(tool, Tool::Polyline | Tool::Polygon) {
+            if enter && matches!(tool, Tool::Polyline | Tool::Polygon | Tool::CurveArrow) {
                 let (stroke, fill, w) = sel_style;
                 self.finish_draft(tool, stroke, fill, w);
             }
@@ -1590,6 +1684,7 @@ impl EcarteApp {
                 (egui::Key::C, Tool::Circle),
                 (egui::Key::L, Tool::Line),
                 (egui::Key::A, Tool::Arrow),
+                (egui::Key::F, Tool::CurveArrow),
                 (egui::Key::R, Tool::Rect),
                 (egui::Key::G, Tool::Polygon),
                 (egui::Key::M, Tool::Capital),
@@ -1709,9 +1804,12 @@ impl EcarteApp {
         }
         let id = if tool == Tool::Polygon {
             self.doc.add_item("Polygone", stroke, fill, w, Kind::Polygon { pts, holes: vec![] })
+        } else if tool == Tool::CurveArrow {
+            self.doc.add_item("Flèche courbe", stroke, [0, 0, 0, 0], w, Kind::Line { pts, arrow_start: false, arrow_end: true, geodesic: false })
         } else {
             self.doc.add_item("Polyligne", stroke, [0, 0, 0, 0], w, Kind::Line { pts, arrow_start: false, arrow_end: false, geodesic: false })
         };
+        self.apply_line_defaults(id, tool);
         self.selected = Some(id);
         self.tab = Tab::Items;
     }
@@ -1879,6 +1977,12 @@ impl eframe::App for EcarteApp {
                     color_btn(ui, &mut self.cur_fill).on_hover_text("Remplissage");
                 });
                 ui.add(egui::DragValue::new(&mut self.cur_width).range(0.5..=20.0).speed(0.1).prefix("trait "));
+                if matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Polyline | Tool::CurveArrow | Tool::Circle | Tool::Rect | Tool::Polygon) {
+                    line_style_combo(ui, "curline", &mut self.cur_line);
+                }
+                if matches!(self.tool, Tool::Arrow | Tool::CurveArrow) {
+                    head_combo(ui, "curhead", &mut self.cur_head);
+                }
                 if self.tool == Tool::Capital {
                     ui.checkbox(&mut self.cap_with_name, "Avec le nom");
                 }
@@ -2198,6 +2302,10 @@ fn draw_tool_icon(p: &egui::Painter, r: Rect, tool: Tool, c: Color32) {
         Tool::Arrow => {
             p.line_segment([pt(0.0, 1.0), pt(0.8, 0.2)], st);
             add(epaint::Shape::convex_polygon(vec![pt(1.0, 0.0), pt(0.62, 0.12), pt(0.88, 0.38)], c, epaint::Stroke::NONE));
+        }
+        Tool::CurveArrow => {
+            add(epaint::Shape::line((0..=12).map(|i| { let t = i as f32 / 12.0; pt(0.05 + 0.65 * t, 0.95 - 0.75 * t + 0.35 * (t * std::f32::consts::PI).sin()) }).collect(), st));
+            add(epaint::Shape::convex_polygon(vec![pt(1.0, 0.05), pt(0.62, 0.12), pt(0.88, 0.42)], c, epaint::Stroke::NONE));
         }
         Tool::Polyline => add(epaint::Shape::line(vec![pt(0.0, 0.9), pt(0.3, 0.2), pt(0.6, 0.8), pt(1.0, 0.1)], st)),
         Tool::Rect => {
