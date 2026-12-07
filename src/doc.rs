@@ -11,6 +11,49 @@ pub enum Pos {
     Page { x: f32, y: f32 },
 }
 
+/// Motif d'un aplat : couleur pleine, hachures, quadrillage ou pointillés (dans la couleur
+/// de remplissage, sur fond transparent).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Pattern {
+    #[default]
+    Solid,
+    Diag,
+    DiagBack,
+    Cross,
+    Horizontal,
+    Vertical,
+    Grid,
+    Dots,
+    DotsLarge,
+}
+
+impl Pattern {
+    pub const ALL: [Pattern; 9] = [
+        Pattern::Solid,
+        Pattern::Diag,
+        Pattern::DiagBack,
+        Pattern::Cross,
+        Pattern::Horizontal,
+        Pattern::Vertical,
+        Pattern::Grid,
+        Pattern::Dots,
+        Pattern::DotsLarge,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Pattern::Solid => "Plein",
+            Pattern::Diag => "Hachures ╱",
+            Pattern::DiagBack => "Hachures ╲",
+            Pattern::Cross => "Hachures croisées",
+            Pattern::Horizontal => "Lignes horizontales",
+            Pattern::Vertical => "Lignes verticales",
+            Pattern::Grid => "Quadrillage",
+            Pattern::Dots => "Pointillés",
+            Pattern::DotsLarge => "Gros points",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum HAlign {
     Left,
@@ -62,7 +105,12 @@ pub enum Kind {
     Circle { center: Pos, radius: f32, unit: RadiusUnit },
     Line { pts: Vec<Pos>, arrow_start: bool, arrow_end: bool, geodesic: bool },
     Rect { a: Pos, b: Pos },
-    Polygon { pts: Vec<Pos> },
+    Polygon {
+        pts: Vec<Pos>,
+        /// Trous (enclaves, lacs…), règle pair-impair.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holes: Vec<Vec<Pos>>,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -77,6 +125,12 @@ pub struct Item {
     pub width: f32,
     pub dashed: bool,
     pub kind: Kind,
+    /// Motif du remplissage.
+    #[serde(default)]
+    pub pattern: Pattern,
+    /// Dessiné sous le fond importé (aplats : les traits du fond restent visibles).
+    #[serde(default)]
+    pub below: bool,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -164,11 +218,20 @@ pub struct MapSettings {
     pub border_width: f32,
     pub show_land: bool,
     pub country_colors: BTreeMap<String, Rgba>,
+    /// Motif des pays coloriés (absent = plein).
+    pub country_patterns: BTreeMap<String, Pattern>,
     pub country_labels: bool,
     pub country_label_size: f32,
     pub country_label_min_area: f64,
     pub graticule: Graticule,
     pub capitals: CapitalsStyle,
+    /// Décalage de la vue en unités projetées (projections qui se déplacent par translation).
+    pub pan: [f64; 2],
+    /// Afficher le fond généré (océans, terres, frontières, couches). Les pays coloriés
+    /// restent visibles même s'il est masqué (utile avec un fond importé).
+    pub show_base: bool,
+    /// Fond de carte importé (image, SVG ou PDF).
+    pub image: Option<crate::basemap::BaseImage>,
 }
 impl Default for MapSettings {
     fn default() -> Self {
@@ -187,11 +250,15 @@ impl Default for MapSettings {
             border_width: 0.7,
             show_land: true,
             country_colors: BTreeMap::new(),
+            country_patterns: BTreeMap::new(),
             country_labels: false,
             country_label_size: 11.0,
             country_label_min_area: 30.0,
             graticule: Graticule::default(),
             capitals: CapitalsStyle::default(),
+            pan: [0.0, 0.0],
+            show_base: true,
+            image: None,
         }
     }
 }
@@ -267,10 +334,12 @@ pub struct Legend {
     pub corner: Corner,
     pub size: f32,
     pub entries: Vec<(Rgba, String)>,
+    /// Motif de chaque entrée (même ordre que `entries` ; absent = plein).
+    pub patterns: Vec<Pattern>,
 }
 impl Default for Legend {
     fn default() -> Self {
-        Legend { visible: false, title: "Légende".into(), corner: Corner::BottomRight, size: 15.0, entries: vec![] }
+        Legend { visible: false, title: "Légende".into(), corner: Corner::BottomRight, size: 15.0, entries: vec![], patterns: vec![] }
     }
 }
 
@@ -306,7 +375,7 @@ impl Document {
     pub fn add_item(&mut self, name: &str, stroke: Rgba, fill: Rgba, width: f32, kind: Kind) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
-        self.items.push(Item { id, name: format!("{name} {id}"), visible: true, stroke, fill, width, dashed: false, kind });
+        self.items.push(Item { id, name: format!("{name} {id}"), visible: true, stroke, fill, width, dashed: false, kind, pattern: Pattern::Solid, below: false });
         id
     }
 

@@ -2,8 +2,9 @@
 
 Outil de cartographie léger (Rust), pensé pour les petites machines : fonds de carte avec
 cadrage, graticule et libellés intégrés, annotations (titres, flèches, points, cercles,
-rectangles, polygones, textes), coloriage de pays, légende, échelle, flèche du nord,
-export **SVG / PNG / JPG**. Linux et Windows natifs.
+rectangles, polygones, textes), coloriage de pays, **aplats et hachures**, légende, échelle,
+flèche du nord, **import de fonds de carte** (image, SVG, PDF), export **SVG / PNG / JPG**.
+Linux et Windows natifs.
 
 ## Hors ligne d'abord
 
@@ -18,17 +19,51 @@ export **SVG / PNG / JPG**. Linux et Windows natifs.
 
 - Projections : Mercator, équirectangulaire, sinusoïdale, Mollweide, orthographique, azimutale
   équivalente, stéréographique, conique conforme de Lambert, polaire (azimutale équidistante,
-  pôle Nord ou Sud).
+  pôle Nord ou Sud) et **Bertin 1953** (celle de nombreux fonds scolaires, d-maps…).
+- Navigation : zoom à la molette ou au pavé tactile **vers le curseur**, déplacement à la souris
+  ou aux flèches, `+`/`-`, `Origine`/`0` = monde entier.
+- Motifs de remplissage : plein, hachures ╱ ╲, hachures croisées, lignes horizontales ou
+  verticales, quadrillage, pointillés, gros points. Pour les pays coloriés (outil pinceau), les
+  cercles, rectangles, polygones, les aplats et les entrées de légende (exportés en SVG/PNG/JPG).
 - Graticule : pas, couleur, pointillés, étiquettes sur les côtés choisis. Cadre simple / double / bandes alternées.
 - Éléments : texte (rotation, halo), points (6 formes), cercles en km ou px, lignes et flèches
   (grand cercle optionnel ; coupure correcte à l'antiméridien et aux zones masquées), rectangles,
   polygones, polylignes ; ordre, visibilité, duplication, annuler/rétablir.
 - Villes : outil **Ville** (touche V) : recherche parmi 243 villes intégrées ou saisie libre de
   coordonnées, puis point nommé placé sur la carte.
-- Fichiers `.ecarte` (JSON). Export PNG/JPG jusqu'à 600 dpi, SVG vectoriel.
+- Fichiers `.ecarte` (JSON, le fond importé y est inclus). Export PNG/JPG jusqu'à 600 dpi, SVG vectoriel.
+- Confirmation avant de quitter / ouvrir / créer si le document a des modifications non
+  enregistrées (« • » dans le titre de la fenêtre).
 
-Raccourcis : molette = zoom carte ; ✋/clic milieu = déplacer ; S H T P C L A R G M V K = outils ;
-Ctrl+Z/Y, Ctrl+S, Ctrl+O, Suppr.
+Raccourcis : molette = zoom vers le curseur ; ✋/clic milieu = déplacer ; flèches = déplacer la
+carte (ou l'élément sélectionné, Maj = ×10) ; S H T P C L A R G M V K B = outils ;
+Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Maj+S, Ctrl+E (exporter), Ctrl+I (importer un fond), Ctrl+D
+(dupliquer), Ctrl+Z/Y, Suppr, Échap.
+
+## Fonds de carte importés
+
+Pour travailler sur le fond fourni par le professeur (d-maps, fiche d'évaluation…) :
+
+1. **Fichier > Importer un fond de carte** (Ctrl+I) ou glisser le fichier sur la fenêtre :
+   PNG, JPG, SVG ou PDF (une page au choix). Le cadre de la carte est détecté automatiquement
+   (en-tête, tableau de notation… sont retirés) ; recadrage modifiable dans l'onglet **Fond importé**.
+2. Choisir dans **Carte** la projection du fond (souvent *Bertin 1953* pour d-maps).
+3. **Calage** (onglet Fond importé) : taper une ville (Entrée), puis cliquer sur sa position
+   dans l'image ; 2 villes suffisent, 3 ou plus corrigent les déformations. L'écart moyen est affiché.
+   Une fois calé, le fond suit le zoom, le déplacement et même un changement de projection (reprojection).
+4. Annoter : villes, flèches, pays coloriés (le fond généré peut rester masqué) et **aplats**.
+
+### Aplats (outil pot de peinture, touche B)
+
+Un fond importé n'a pas de pays « connus » de l'application : l'outil **Aplat** remplit la zone
+fermée cliquée de l'image (pays, région, océan…), comme un pot de peinture, avec la couleur et le
+motif choisis. L'aplat est posé **sous** le fond : ses traits et ses noms restent visibles.
+
+- Clic sur un aplat existant : nouvelle couleur / nouveau motif ; clic droit : effacer.
+- **Refermer** (px) : referme les petites coupures des traits si l'aplat « fuit » (frontières en
+  pointillés…) ; Ctrl+Z annule.
+- Les aplats sont géographiques (ils suivent la carte) : calez le fond avant de les poser.
+- **Légende > Depuis les pays coloriés et aplats** crée les entrées avec leurs motifs.
 
 ## Compiler
 

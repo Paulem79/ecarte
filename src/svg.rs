@@ -83,6 +83,11 @@ pub fn to_svg(prims: &[Prim], w: f32, h: f32, font: &str) -> String {
                     stroke_attr(*stroke)
                 );
             }
+            Prim::Image(img) => {
+                if let Some(e) = crate::basemap::svg_element(img) {
+                    s.push_str(&e);
+                }
+            }
             Prim::Circle { c, r, fill, stroke } => {
                 let _ = writeln!(s, "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{:.2}\"{}{}/>", c[0], c[1], r, fill_attr(*fill), stroke_attr(*stroke));
             }

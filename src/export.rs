@@ -110,7 +110,7 @@ mod manual {
         d.map.center_lon = 12.0;
         d.map.center_lat = 52.0;
         d.map.country_colors.insert("FRA".into(), [220, 120, 90, 255]);
-        d.map.capitals.mode = CapMode::PointsAndNames;
+        d.map.capitals.mode = crate::doc::CapMode::PointsAndNames;
         d.map.country_labels = true;
         d.legend.visible = true;
         d.legend.entries.push(([220, 120, 90, 255], "France".into()));
@@ -163,5 +163,123 @@ mod view_dump {
         d.map.zoom = g("ZOOM", 3.0);
         d.title.visible = false;
         export(&d, &data, std::path::Path::new(&format!("{out}/v.png")), Format::Png, 72.0, 90).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod gallery {
+    use super::*;
+
+    /// ECARTE_OUT=dossier cargo test --release gallery -- --ignored
+    #[test]
+    #[ignore]
+    fn projection_gallery() {
+        let out = std::env::var("ECARTE_OUT").unwrap();
+        let data = Data::embedded_only();
+        for proj in crate::geo::Projection::ALL {
+            for (clon, clat, z) in [(0.0, 0.0, 1.0), (150.0, 40.0, 1.0), (-100.0, -30.0, 1.6)] {
+                let mut d = Document::default();
+                d.map.proj = proj;
+                d.map.center_lon = clon;
+                d.map.center_lat = clat;
+                d.map.zoom = z;
+                d.title.text = format!("{proj:?} {clon} {clat} z{z}");
+                let name = format!("{out}/{proj:?}_{clon}_{clat}.png");
+                export(&d, &data, std::path::Path::new(&name), Format::Png, 48.0, 90).unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod import_manual {
+    use super::*;
+    use crate::doc::*;
+
+    /// ECARTE_PDF=fichier ECARTE_OUT=dossier cargo test --release import_manual -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn import_pdf_and_overlay() {
+        let out = std::env::var("ECARTE_OUT").unwrap();
+        let src = std::env::var("ECARTE_PDF").unwrap();
+        let t = std::time::Instant::now();
+        let (mut img, pages) = crate::basemap::import(std::path::Path::new(&src), 0).expect("import");
+        println!("import {:?} : {}x{} px, {pages} page(s), crop {:?}", t.elapsed(), img.w, img.h, img.crop);
+        std::fs::write(format!("{out}/raw.png"), img.data.bytes.as_slice()).unwrap();
+        let data = Data::embedded_only();
+        let mut d = Document::default();
+        d.map.proj = crate::geo::Projection::Bertin1953;
+        d.title.text = "Import".into();
+        let view = scene::View::new(&d);
+        img.fit_to_frame(&view);
+        d.map.image = Some(img);
+        d.map.show_base = false;
+        d.map.country_colors.insert("FRA".into(), [230, 120, 80, 255]);
+        export(&d, &data, std::path::Path::new(&format!("{out}/fit.png")), Format::Png, 96.0, 90).unwrap();
+        // calage : positions des marqueurs relevées sur fit.png (pixels de page)
+        {
+            let view = scene::View::new(&d);
+            let img = d.map.image.as_mut().unwrap();
+            for (name, lon, lat, x, y) in [
+                ("Paris", 2.35, 48.86, 668.0, 497.0),
+                ("Tokyo", 139.69, 35.69, 981.0, 260.0),
+                ("Buenos Aires", -58.38, -34.6, 307.0, 716.0),
+                ("Jakarta", 106.85, -6.2, 1122.0, 536.0),
+                ("Los Angeles", -118.24, 34.05, 447.0, 218.0),
+            ] {
+                let (u, v) = img.page_to_px(&view, [x, y]).unwrap();
+                img.points.push(crate::basemap::CtrlPoint { name: name.into(), lon, lat, u, v });
+            }
+            img.calibrate(&view).unwrap();
+            println!("écart moyen {:?} km, affine {:?}", img.residual_km(), img.calib.affine);
+        }
+        // aplats au pot de peinture, avec motifs
+        {
+            let view = scene::View::new(&d);
+            let img = d.map.image.clone().unwrap();
+            for (x, y, col, pat) in [
+                (450.0, 620.0, [80, 170, 80, 255], Pattern::Diag),
+                (700.0, 590.0, [200, 60, 60, 255], Pattern::Dots),
+                (900.0, 300.0, [240, 170, 60, 255], Pattern::Solid),
+                (1300.0, 550.0, [60, 90, 200, 255], Pattern::Cross),
+                (1000.0, 660.0, [120, 170, 230, 255], Pattern::Horizontal),
+                (733.0, 515.0, [150, 60, 160, 255], Pattern::Grid),
+                (810.0, 780.0, [230, 200, 60, 255], Pattern::DotsLarge),
+            ] {
+                let (u, v) = img.page_to_px(&view, [x, y]).unwrap();
+                let t = std::time::Instant::now();
+                let rings = crate::basemap::region_at(&img, u, v, 1).expect("zone");
+                println!("zone ({x},{y}) : {} contours, {} sommets, {:?}", rings.len(), rings.iter().map(|r| r.len()).sum::<usize>(), t.elapsed());
+                let (outer, holes) = crate::basemap::region_geo(&img, &rings);
+                let to_pos = |r: Vec<(f64, f64)>| -> Vec<Pos> { r.into_iter().map(|(lon, lat)| Pos::Geo { lon, lat }).collect() };
+                let pts = outer.map(to_pos).unwrap_or_default();
+                let id = d.add_item("Aplat", [0, 0, 0, 0], col, 0.0, Kind::Polygon { pts, holes: holes.into_iter().map(to_pos).collect() });
+                let it = d.item_mut(id).unwrap();
+                it.pattern = pat;
+                it.below = true;
+            }
+            d.map.graticule.show = false;
+            d.legend.visible = true;
+            d.legend.entries = vec![([80, 170, 80, 255], "Hachures".into()), ([200, 60, 60, 255], "Points".into()), ([60, 90, 200, 255], "Croisées".into())];
+            d.legend.patterns = vec![Pattern::Diag, Pattern::Dots, Pattern::Cross];
+            export(&d, &data, std::path::Path::new(&format!("{out}/aplats.png")), Format::Png, 96.0, 90).unwrap();
+            export(&d, &data, std::path::Path::new(&format!("{out}/aplats.svg")), Format::Svg, 96.0, 90).unwrap();
+            let mut m = d.clone();
+            m.map.proj = crate::geo::Projection::Mollweide;
+            export(&m, &data, std::path::Path::new(&format!("{out}/aplats_moll.png")), Format::Png, 96.0, 90).unwrap();
+        }
+        d.map.show_base = true;
+        d.map.graticule.show = false;
+        d.map.land = [255, 230, 150, 255];
+        d.map.border = [220, 0, 0, 255];
+        d.map.capitals.mode = crate::doc::CapMode::PointsAndNames;
+        export(&d, &data, std::path::Path::new(&format!("{out}/calib.png")), Format::Png, 96.0, 90).unwrap();
+        export(&d, &data, std::path::Path::new(&format!("{out}/calib.svg")), Format::Svg, 96.0, 90).unwrap();
+        // reprojeté en Mercator
+        d.map.proj = crate::geo::Projection::Mercator;
+        export(&d, &data, std::path::Path::new(&format!("{out}/merc.png")), Format::Png, 72.0, 90).unwrap();
+        // aller-retour JSON
+        let back = Document::from_json(&d.to_json()).unwrap();
+        assert_eq!(back, d);
     }
 }

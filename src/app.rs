@@ -29,10 +29,16 @@ enum Tool {
     Capital,
     City,
     Paint,
+    /// Aplat sur le fond importé (pot de peinture).
+    Bucket,
+    /// Placement d'un point de calage du fond importé (hors barre d'outils).
+    Calib,
+    /// Recadrage du fond importé à la souris (hors barre d'outils).
+    Crop,
 }
 
 impl Tool {
-    const ALL: [(Tool, &'static str, &'static str); 13] = [
+    const ALL: [(Tool, &'static str, &'static str); 14] = [
         (Tool::Select, "⬉", "Sélection / déplacer (S)"),
         (Tool::Pan, "✋", "Déplacer la carte (molette = zoom) (H)"),
         (Tool::Text, "T", "Texte (T)"),
@@ -46,6 +52,7 @@ impl Tool {
         (Tool::Capital, "", "Capitale d'un pays : clic sur le pays (M)"),
         (Tool::City, "⌖", "Placer une ville (V) : recherche ou coordonnées"),
         (Tool::Paint, "🖌", "Colorier un pays (clic droit = effacer) (K)"),
+        (Tool::Bucket, "🪣", "Aplat sur le fond importé : clic dans une zone fermée (clic droit = effacer) (B)"),
     ];
 }
 
@@ -55,8 +62,17 @@ enum Tab {
     Page,
     Items,
     Legend,
+    Fond,
     Data,
     Export,
+}
+
+/// Action en attente d'une confirmation (modifications non enregistrées).
+#[derive(Clone)]
+enum Pending {
+    Quit,
+    New,
+    Open(Option<PathBuf>),
 }
 
 enum SyncMsg {
@@ -79,6 +95,7 @@ enum U {
     Stroke { pts: Vec<P>, closed: bool, color: Color32, width: f32, dashed: bool },
     Circle { c: P, r: f32, fill: Option<Color32>, stroke: Option<(Color32, f32, bool)> },
     Text { pos: P, text: String, size: f32, color: Color32, align: HAlign, rot: f32, halo: Option<Color32> },
+    Image { data: crate::basemap::ImgBytes, white: bool, verts: Vec<P>, uvs: Vec<[f32; 2]>, idx: Vec<u32>, opacity: f32 },
     ClipBegin([f32; 4]),
     ClipEnd,
 }
@@ -93,6 +110,14 @@ fn convert(prims: &[Prim]) -> Vec<U> {
         match p {
             Prim::ClipBegin(r) => out.push(U::ClipBegin(*r)),
             Prim::ClipEnd => out.push(U::ClipEnd),
+            Prim::Image(ip) => out.push(U::Image {
+                data: ip.data.clone(),
+                white: ip.white_transparent,
+                verts: ip.verts.clone(),
+                uvs: ip.uvs.clone(),
+                idx: ip.idx.clone(),
+                opacity: ip.opacity,
+            }),
             Prim::Path { rings, closed, fill, stroke } => {
                 if let (Some(f), true) = (fill, *closed) {
                     let mut flat: Vec<f64> = Vec::new();
@@ -184,6 +209,9 @@ pub struct EcarteApp {
     cur_fill: Rgba,
     cur_width: f32,
     paint_color: Rgba,
+    paint_pattern: Pattern,
+    /// Outil aplat : coupures des traits refermées (px de l'image).
+    fill_gap: u32,
     cap_with_name: bool,
     city_open: bool,
     city_query: String,
@@ -199,7 +227,20 @@ pub struct EcarteApp {
     dpi: f32,
     jpg_quality: u8,
     export_rx: Option<mpsc::Receiver<Result<String, String>>>,
-    quit_after_save: bool,
+
+    /// Document tel qu'enregistré (pour signaler les modifications non enregistrées).
+    saved: Document,
+    confirm: Option<Pending>,
+    allow_close: bool,
+    textures: Textures,
+    /// Point de calage en attente d'un clic sur l'image.
+    calib_target: Option<crate::basemap::CtrlPoint>,
+    calib_query: String,
+    calib_lon: f64,
+    calib_lat: f64,
+    pdf_pages: usize,
+    /// Coin de départ du recadrage à la souris (pixels de l'image).
+    crop_start: Option<(f64, f64)>,
 }
 
 impl EcarteApp {
@@ -233,6 +274,8 @@ impl EcarteApp {
             cur_fill: [200, 30, 30, 60],
             cur_width: 3.0,
             paint_color: [230, 160, 70, 255],
+            paint_pattern: Pattern::Solid,
+            fill_gap: 1,
             cap_with_name: true,
             city_open: false,
             city_query: String::new(),
@@ -246,7 +289,238 @@ impl EcarteApp {
             dpi: 150.0,
             jpg_quality: 90,
             export_rx: None,
-            quit_after_save: false,
+            saved: Document::default(),
+            confirm: None,
+            allow_close: false,
+            textures: HashMap::new(),
+            calib_target: None,
+            calib_query: String::new(),
+            calib_lon: 0.0,
+            calib_lat: 0.0,
+            pdf_pages: 1,
+            crop_start: None,
+        }
+    }
+
+    fn modified(&self) -> bool {
+        self.doc != self.saved
+    }
+
+    /// Exécute l'action, ou demande d'abord quoi faire des modifications non enregistrées.
+    fn request(&mut self, a: Pending) {
+        if self.modified() {
+            self.confirm = Some(a);
+        } else {
+            self.run_pending(a);
+        }
+    }
+
+    fn run_pending(&mut self, a: Pending) {
+        match a {
+            Pending::Quit => {
+                self.allow_close = true;
+            }
+            Pending::New => {
+                self.set_doc(Document::default());
+                self.path = None;
+                self.status = "Nouvelle carte.".into();
+            }
+            Pending::Open(Some(p)) => self.open_path(p),
+            Pending::Open(None) => self.open(),
+        }
+    }
+
+    fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.confirm.clone() else { return };
+        let mut choice: Option<u8> = None;
+        egui::Window::new("Modifications non enregistrées")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label("La carte a été modifiée depuis le dernier enregistrement.");
+                ui.horizontal(|ui| {
+                    if ui.button("Enregistrer").clicked() {
+                        choice = Some(0);
+                    }
+                    if ui.button("Ne pas enregistrer").clicked() {
+                        choice = Some(1);
+                    }
+                    if ui.button("Annuler").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        choice = Some(2);
+                    }
+                });
+            });
+        match choice {
+            Some(0) => {
+                self.confirm = None;
+                if self.save(false) {
+                    self.run_pending(a);
+                }
+            }
+            Some(1) => {
+                self.confirm = None;
+                self.run_pending(a);
+            }
+            Some(_) => self.confirm = None,
+            None => {}
+        }
+        if self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Importe un fond de carte (image, SVG, PDF) et le pose dans le cadre.
+    fn import_base(&mut self, path: PathBuf, page: usize) {
+        match crate::basemap::import(&path, page) {
+            Ok((mut img, pages)) => {
+                self.pdf_pages = pages;
+                // Le fond est posé sur la vue « monde entier » : le zoom et le
+                // déplacement restent ensuite libres, le fond suit la carte.
+                self.doc.map.zoom = 1.0;
+                self.doc.map.pan = [0.0, 0.0];
+                let view = View::new(&self.doc);
+                img.fit_to_frame(&view);
+                let first = self.doc.map.image.is_none();
+                if let Some(old) = &self.doc.map.image {
+                    // Réimport (autre page) : garde les réglages d'affichage.
+                    img.opacity = old.opacity;
+                    img.above = old.above;
+                    img.white_transparent = old.white_transparent;
+                }
+                self.doc.map.image = Some(img);
+                if first {
+                    // Un fond importé remplace d'ordinaire le fond généré ; le quadrillage
+                    // n'a de sens qu'une fois le fond calé.
+                    self.doc.map.show_base = false;
+                    self.doc.map.graticule.show = false;
+                    self.doc.map.graticule.labels = false;
+                    if self.doc.frame.style == FrameStyle::Ticks {
+                        self.doc.frame.style = FrameStyle::Simple;
+                    }
+                    self.doc.frame.scale_bar = false;
+                }
+                self.tab = Tab::Fond;
+                logs::info(&format!("fond importé : {}", path.display()));
+                self.status = if pages > 1 {
+                    format!("Fond importé : page {} sur {pages} de {}", page + 1, path.display())
+                } else {
+                    format!("Fond importé : {}", path.display())
+                };
+            }
+            Err(e) => {
+                logs::error(&format!("import du fond {} : {e}", path.display()));
+                self.status = format!("Import impossible : {e}");
+            }
+        }
+    }
+
+    fn pick_base(&mut self) {
+        let Some(p) = rfd::FileDialog::new()
+            .add_filter("Fond de carte (image, SVG, PDF)", &["png", "jpg", "jpeg", "svg", "pdf"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.import_base(p, 0);
+    }
+
+    /// Fichiers glissés sur la fenêtre : carte .ecarte ou fond à importer.
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for p in files {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext == "ecarte" {
+                self.request(Pending::Open(Some(p)));
+            } else if crate::basemap::is_importable(&p) {
+                self.import_base(p, 0);
+            } else {
+                self.status = format!("Format non pris en charge : {}", p.display());
+            }
+        }
+    }
+
+    /// Recadre la vue sur le monde entier (selon la projection).
+    fn reset_view(&mut self) {
+        let m = &mut self.doc.map;
+        m.zoom = 1.0;
+        m.pan = [0.0, 0.0];
+        m.center_lon = 0.0;
+        m.center_lat = if m.proj.is_polar() { if m.center_lat >= 0.0 { 90.0 } else { -90.0 } } else { 0.0 };
+    }
+
+    /// Zoom d'un facteur `f` en gardant fixe le point de page `at` (curseur).
+    fn zoom_at(&mut self, view: &View, f: f64, at: Option<P>) {
+        let m = &mut self.doc.map;
+        let nz = (m.zoom * f).clamp(0.3, 400.0);
+        let f = nz / m.zoom;
+        if (f - 1.0).abs() < 1e-9 {
+            return;
+        }
+        m.zoom = nz;
+        let Some(h) = at else { return };
+        let fr = view.frame;
+        let fc = [fr[0] + fr[2] / 2.0, fr[1] + fr[3] / 2.0];
+        if m.proj.pans_by_offset() {
+            let (hx, hy) = view.page_to_xy(h);
+            let (cx, cy) = view.page_to_xy(fc);
+            m.pan[0] += (hx - cx) * (1.0 - 1.0 / f);
+            m.pan[1] += (hy - cy) * (1.0 - 1.0 / f);
+        } else {
+            let k = (1.0 - 1.0 / f) as f32;
+            let target = [fc[0] + (h[0] - fc[0]) * k, fc[1] + (h[1] - fc[1]) * k];
+            if let Some((lo, la)) = view.unproject(target) {
+                m.center_lon = lo;
+                m.center_lat = la.clamp(-85.0, 85.0);
+            }
+        }
+    }
+
+    /// Déplace la vue de (dx, dy) pixels de page (la carte suit la souris).
+    fn pan_by(&mut self, view: &View, dx: f32, dy: f32) {
+        let m = &mut self.doc.map;
+        if m.proj.pans_by_offset() {
+            m.pan[0] -= dx as f64 / view.scale;
+            m.pan[1] += dy as f64 / view.scale;
+            return;
+        }
+        let f = view.frame;
+        let c = [f[0] + f[2] / 2.0 - dx, f[1] + f[3] / 2.0 - dy];
+        if let Some((lo, la)) = view.unproject(c) {
+            m.center_lon = lo;
+            m.center_lat = la.clamp(-85.0, 85.0);
+        }
+    }
+
+    /// Charge (ou recharge) les textures des fonds importés présents dans le cache d'affichage.
+    fn ensure_textures(&mut self, ctx: &egui::Context) {
+        let max_side = ctx.input(|i| i.max_texture_side).clamp(1024, 8192) as u32;
+        let mut wanted = Vec::new();
+        for u in &self.cache {
+            if let U::Image { data, white, .. } = u {
+                wanted.push((data.clone(), *white));
+            }
+        }
+        self.textures.retain(|k, _| wanted.iter().any(|(d, w)| (d.key, *w) == *k));
+        for (data, white) in wanted {
+            if self.textures.contains_key(&(data.key, white)) {
+                continue;
+            }
+            let Some(img) = crate::basemap::decoded(&data, white) else { continue };
+            let img = if img.width().max(img.height()) > max_side {
+                let k = max_side as f32 / img.width().max(img.height()) as f32;
+                Arc::new(image::imageops::resize(
+                    img.as_ref(),
+                    ((img.width() as f32 * k) as u32).max(1),
+                    ((img.height() as f32 * k) as u32).max(1),
+                    image::imageops::FilterType::Triangle,
+                ))
+            } else {
+                img
+            };
+            let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            let tex = ctx.load_texture(format!("fond-{}-{white}", data.key), ci, egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR });
+            self.textures.insert((data.key, white), tex);
         }
     }
 
@@ -265,6 +539,7 @@ impl EcarteApp {
         self.selected = None;
         self.draft.clear();
         self.dirty = true;
+        self.saved = self.doc.clone();
     }
 
     fn do_undo(&mut self) {
@@ -286,6 +561,14 @@ impl EcarteApp {
     }
 
     fn save(&mut self, as_new: bool) -> bool {
+        let ok = self.save_inner(as_new);
+        if ok {
+            self.saved = self.doc.clone();
+        }
+        ok
+    }
+
+    fn save_inner(&mut self, as_new: bool) -> bool {
         let path = if as_new || self.path.is_none() {
             rfd::FileDialog::new().add_filter("Carte E-cart-é", &["ecarte"]).set_file_name("carte.ecarte").save_file()
         } else {
@@ -323,9 +606,14 @@ impl EcarteApp {
     }
 
     pub fn open_path(&mut self, p: PathBuf) {
+        if crate::basemap::is_importable(&p) {
+            self.import_base(p, 0);
+            return;
+        }
         match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| Document::from_json(&s)) {
             Ok(d) => {
                 self.set_doc(d);
+                self.saved = self.doc.clone();
                 logs::info(&format!("ouvert : {}", p.display()));
                 self.status = format!("Ouvert : {}", p.display());
                 self.path = Some(p);
@@ -391,9 +679,29 @@ impl EcarteApp {
 
 // ------------------------------------------------------------ Panneaux
 
+/// Bouton de couleur qui n'écrit la couleur que si l'utilisateur la change : la conversion
+/// d'egui (couleurs semi-transparentes) n'est pas exacte et modifierait sinon le document
+/// à chaque affichage (fausse « modification », pile d'annulation polluée).
+fn pattern_combo(ui: &mut egui::Ui, id: &str, p: &mut Pattern) {
+    egui::ComboBox::from_id_salt(id).selected_text(p.label()).width(150.0).show_ui(ui, |ui| {
+        for q in Pattern::ALL {
+            ui.selectable_value(p, q, q.label());
+        }
+    });
+}
+
+fn color_btn(ui: &mut egui::Ui, c: &mut Rgba) -> egui::Response {
+    let mut tmp = *c;
+    let r = ui.color_edit_button_srgba_unmultiplied(&mut tmp);
+    if r.changed() {
+        *c = tmp;
+    }
+    r
+}
+
 fn rgba_edit(ui: &mut egui::Ui, label: &str, c: &mut Rgba) {
     ui.horizontal(|ui| {
-        ui.color_edit_button_srgba_unmultiplied(c);
+        color_btn(ui, c);
         ui.label(label);
     });
 }
@@ -426,15 +734,37 @@ impl EcarteApp {
     fn panel_map(&mut self, ui: &mut egui::Ui) {
         let m = &mut self.doc.map;
         ui.heading("Projection");
-        egui::ComboBox::from_id_salt("proj").selected_text(m.proj.label()).width(260.0).show_ui(ui, |ui| {
+        let before = m.proj;
+        egui::ComboBox::from_id_salt("proj").selected_text(m.proj.label()).width(260.0).height(420.0).show_ui(ui, |ui| {
             for p in Projection::ALL {
                 ui.selectable_value(&mut m.proj, p, p.label());
             }
         });
+        if m.proj != before {
+            // Le décalage de vue n'a de sens que dans la projection où il a été fait.
+            m.pan = [0.0, 0.0];
+            if m.proj.pans_by_offset() || before.pans_by_offset() {
+                m.zoom = 1.0;
+            }
+        }
+        if m.proj != before {
+            // Un fond importé non calé est simplement posé dans le cadre : on le repose
+            // dans la nouvelle projection au lieu de le reprojeter.
+            if self.doc.map.image.as_ref().is_some_and(|i| i.points.len() < 2) {
+                let view = View::new(&self.doc);
+                if let Some(img) = self.doc.map.image.as_mut() {
+                    img.fit_to_frame(&view);
+                }
+            }
+        }
+        let m = &mut self.doc.map;
+        if m.proj == Projection::Bertin1953 {
+            ui.small("Projection de Bertin (1953) : celle de nombreux fonds de carte du monde utilisés en classe. Elle est fixe : la vue se déplace sans tourner le globe.");
+        }
         if m.proj.is_polar() && m.center_lat.abs() < 89.9 {
             m.center_lat = if m.center_lat >= 0.0 { 90.0 } else { -90.0 };
         }
-        ui.horizontal(|ui| {
+        if m.proj != Projection::Bertin1953 { ui.horizontal(|ui| {
             ui.label(if m.proj.is_polar() { "Méridien" } else { "Centre" });
             ui.add(egui::DragValue::new(&mut m.center_lon).speed(0.5).range(-180.0..=180.0).suffix("° lon"));
             if m.proj.is_polar() {
@@ -443,7 +773,7 @@ impl EcarteApp {
             } else {
                 ui.add(egui::DragValue::new(&mut m.center_lat).speed(0.5).range(-85.0..=85.0).suffix("° lat"));
             }
-        });
+        }); }
         if m.proj.is_polar() {
             ui.small("Projection azimutale équidistante : le monde est un disque centré sur le pôle choisi.");
         }
@@ -459,20 +789,29 @@ impl EcarteApp {
             });
         }
         ui.horizontal_wrapped(|ui| {
+            let polar_lat = if m.center_lat >= 0.0 { 90.0 } else { -90.0 };
             if ui.button("Monde entier").clicked() {
                 m.zoom = 1.0;
+                m.pan = [0.0, 0.0];
                 m.center_lon = 0.0;
-                m.center_lat = 0.0;
+                m.center_lat = if m.proj.is_polar() { polar_lat } else { 0.0 };
             }
-            if ui.button("Europe").clicked() {
-                m.zoom = 4.5;
-                m.center_lon = 12.0;
-                m.center_lat = 52.0;
-            }
-            if ui.button("France").clicked() {
-                m.zoom = 11.0;
-                m.center_lon = 2.5;
-                m.center_lat = 46.5;
+            // Raccourcis régionaux : pour les projections à translation, on décale la vue
+            // jusqu'au lieu au lieu de tourner la projection.
+            for (name, zoom, lon, lat) in [("Europe", 4.5, 12.0, 52.0), ("France", 11.0, 2.5, 46.5)] {
+                if ui.button(name).clicked() {
+                    m.zoom = zoom;
+                    if m.proj.pans_by_offset() {
+                        let pr = crate::geo::Proj::new(crate::geo::Params { proj: m.proj, lon0: m.center_lon, lat0: polar_lat, std1: m.std1, std2: m.std2 });
+                        let home = m.proj.home_xy().unwrap_or((0.0, 0.0));
+                        if let Some((x, y)) = pr.forward(lon, lat, false) {
+                            m.pan = [x - home.0, y - home.1];
+                        }
+                    } else {
+                        m.center_lon = lon;
+                        m.center_lat = lat;
+                    }
+                }
             }
         });
         ui.separator();
@@ -657,6 +996,13 @@ impl EcarteApp {
         if !is_text && !matches!(it.kind, Kind::Line { .. }) {
             rgba_edit(ui, "Remplissage", &mut it.fill);
         }
+        if matches!(it.kind, Kind::Circle { .. } | Kind::Rect { .. } | Kind::Polygon { .. }) {
+            ui.horizontal(|ui| {
+                ui.label("Motif");
+                pattern_combo(ui, "itpat", &mut it.pattern);
+            });
+            ui.checkbox(&mut it.below, "Sous le fond importé (ses traits restent visibles)");
+        }
         if !is_text {
             ui.add(egui::Slider::new(&mut it.width, 0.0..=20.0).text("épaisseur"));
             ui.checkbox(&mut it.dashed, "Pointillé");
@@ -711,9 +1057,13 @@ impl EcarteApp {
                 pos_edit(ui, "Coin A", a);
                 pos_edit(ui, "Coin B", b);
             }
-            Kind::Polygon { pts } => {
-                for (i, p) in pts.iter_mut().enumerate() {
-                    pos_edit(ui, &format!("Sommet {}", i + 1), p);
+            Kind::Polygon { pts, holes } => {
+                if !holes.is_empty() || pts.len() > 40 {
+                    ui.label(format!("{} sommets, {} trou(s)", pts.len(), holes.len()));
+                } else {
+                    for (i, p) in pts.iter_mut().enumerate() {
+                        pos_edit(ui, &format!("Sommet {}", i + 1), p);
+                    }
                 }
             }
         }
@@ -728,10 +1078,17 @@ impl EcarteApp {
         corner_combo(ui, "lgc", &mut lg.corner);
         ui.add(egui::Slider::new(&mut lg.size, 8.0..=40.0).text("taille"));
         let mut del = None;
+        lg.patterns.resize(lg.entries.len(), Pattern::Solid);
         for (i, (c, t)) in lg.entries.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                ui.color_edit_button_srgba_unmultiplied(c);
-                ui.text_edit_singleline(t);
+                color_btn(ui, c);
+                let p = &mut lg.patterns[i];
+                egui::ComboBox::from_id_salt(("lgpat", i)).selected_text(p.label()).width(110.0).show_ui(ui, |ui| {
+                    for q in Pattern::ALL {
+                        ui.selectable_value(p, q, q.label());
+                    }
+                });
+                ui.add(egui::TextEdit::singleline(t).desired_width(130.0));
                 if ui.small_button("x").clicked() {
                     del = Some(i);
                 }
@@ -739,21 +1096,26 @@ impl EcarteApp {
         }
         if let Some(i) = del {
             lg.entries.remove(i);
+            lg.patterns.remove(i);
         }
         ui.horizontal(|ui| {
             if ui.button("+ Entrée").clicked() {
                 lg.entries.push(([200, 60, 60, 255], "Nouvelle entrée".into()));
             }
-            if ui.button("Depuis les pays coloriés").clicked() {
-                let mut seen: Vec<Rgba> = vec![];
-                for c in doc.map.country_colors.values() {
-                    if !seen.contains(c) {
-                        seen.push(*c);
+            if ui.button("Depuis les pays coloriés et aplats").clicked() {
+                let mut seen: Vec<(Rgba, Pattern)> = vec![];
+                let m = &doc.map;
+                let from_countries = m.country_colors.iter().map(|(iso, c)| (*c, m.country_patterns.get(iso).copied().unwrap_or_default()));
+                let from_items = doc.items.iter().filter(|i| i.below && i.visible).map(|i| (i.fill, i.pattern));
+                for k in from_countries.chain(from_items) {
+                    if !seen.contains(&k) {
+                        seen.push(k);
                     }
                 }
-                for c in seen {
-                    if !lg.entries.iter().any(|(k, _)| *k == c) {
+                for (c, p) in seen {
+                    if !lg.entries.iter().zip(&lg.patterns).any(|((k, _), q)| *k == c && *q == p) {
                         lg.entries.push((c, "À nommer".into()));
+                        lg.patterns.push(p);
                     }
                 }
                 lg.visible = true;
@@ -803,7 +1165,9 @@ impl Xf {
     }
 }
 
-fn paint_cache(painter: &egui::Painter, canvas: Rect, xf: &Xf, cache: &[U]) {
+type Textures = HashMap<(u64, bool), egui::TextureHandle>;
+
+fn paint_cache(painter: &egui::Painter, canvas: Rect, xf: &Xf, cache: &[U], textures: &Textures) {
     let mut stack: Vec<egui::Painter> = Vec::new();
     let mut cur = painter.clone();
     for u in cache {
@@ -817,6 +1181,17 @@ fn paint_cache(painter: &egui::Painter, canvas: Rect, xf: &Xf, cache: &[U]) {
                 if let Some(p) = stack.pop() {
                     cur = p;
                 }
+            }
+            U::Image { data, white, verts, uvs, idx, opacity } => {
+                let Some(tex) = textures.get(&(data.key, *white)) else { continue };
+                let a = (opacity * 255.0).round() as u8;
+                let tint = Color32::from_rgba_premultiplied(a, a, a, a);
+                let mut mesh = epaint::Mesh::with_texture(tex.id());
+                for (v, uv) in verts.iter().zip(uvs) {
+                    mesh.vertices.push(epaint::Vertex { pos: xf.to_screen(*v), uv: Pos2::new(uv[0], uv[1]), color: tint });
+                }
+                mesh.indices = idx.clone();
+                cur.add(epaint::Shape::mesh(mesh));
             }
             U::Fill { verts, idx, color, bounds } => {
                 let b = Rect::from_min_max(xf.to_screen([bounds[0], bounds[1]]), xf.to_screen([bounds[2], bounds[3]]));
@@ -903,7 +1278,8 @@ impl EcarteApp {
         if self.dirty {
             self.rebuild();
         }
-        paint_cache(&painter, avail, &xf, &self.cache);
+        self.ensure_textures(&ctx);
+        paint_cache(&painter, avail, &xf, &self.cache, &self.textures);
 
         let view = View::new(&self.doc);
         let hover = resp.hover_pos().map(|p| xf.to_page(p));
@@ -919,11 +1295,15 @@ impl EcarteApp {
             };
         }
 
-        // zoom à la molette
+        // zoom à la molette (ou au pincement), centré sur le curseur
         if resp.hovered() {
-            let dy = ctx.input(|i| i.smooth_scroll_delta().y);
+            let (dy, pinch) = ctx.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
+            let mut f = pinch as f64;
             if dy.abs() > 0.1 {
-                self.doc.map.zoom = (self.doc.map.zoom * (dy as f64 * 0.0015).exp()).clamp(0.3, 200.0);
+                f *= (dy as f64 * 0.0015).exp();
+            }
+            if (f - 1.0).abs() > 1e-6 {
+                self.zoom_at(&view, f, hover);
             }
         }
 
@@ -935,7 +1315,9 @@ impl EcarteApp {
 
         // ------- début de glissement
         if resp.drag_started() {
-            if resp.dragged_by(egui::PointerButton::Middle) || tool == Tool::Pan {
+            if tool == Tool::Crop && resp.dragged_by(egui::PointerButton::Primary) {
+                self.crop_start = press.and_then(|p| self.doc.map.image.as_ref().and_then(|img| img.page_to_px(&view, p)));
+            } else if resp.dragged_by(egui::PointerButton::Middle) || tool == Tool::Pan {
                 self.drag = Drag::Pan;
             } else if let (Some(start), true) = (press, resp.dragged_by(egui::PointerButton::Primary)) {
                 match tool {
@@ -988,19 +1370,7 @@ impl EcarteApp {
             match &self.drag {
                 Drag::Pan => {
                     let d = resp.drag_delta() / s;
-                    let f = view.frame;
-                    let c = [f[0] + f[2] / 2.0 - d.x, f[1] + f[3] / 2.0 - d.y];
-                    if self.doc.map.proj.is_polar() {
-                        // En polaire le centre reste le pôle : on fait seulement tourner le méridien.
-                        let pole = if self.doc.map.center_lat >= 0.0 { 90.0 } else { -90.0 };
-                        if let Some((lo, _)) = view.unproject(c) {
-                            self.doc.map.center_lon = lo;
-                        }
-                        self.doc.map.center_lat = pole;
-                    } else if let Some((lo, la)) = view.unproject(c) {
-                        self.doc.map.center_lon = lo;
-                        self.doc.map.center_lat = la.clamp(-85.0, 85.0);
-                    }
+                    self.pan_by(&view, d.x, d.y);
                 }
                 Drag::Move { orig, start } => {
                     if let Some(cur) = pointer {
@@ -1047,6 +1417,19 @@ impl EcarteApp {
             }
         }
 
+        if resp.drag_stopped() && tool == Tool::Crop {
+            if let (Some(a), Some(img)) = (self.crop_start.take(), self.doc.map.image.as_mut()) {
+                if let Some(b) = pointer.and_then(|p| img.page_to_px(&view, p)) {
+                    let (w, h) = (img.w as f64, img.h as f64);
+                    let r = [a.0.min(b.0) / w, a.1.min(b.1) / h, a.0.max(b.0) / w, a.1.max(b.1) / h].map(|v| v.clamp(0.0, 1.0) as f32);
+                    if r[2] - r[0] > 0.01 && r[3] - r[1] > 0.01 {
+                        img.crop = r;
+                        self.status = "Fond recadré.".into();
+                    }
+                }
+            }
+            self.tool = Tool::Select;
+        }
         if resp.drag_stopped() {
             if let Drag::Create { id, start } = self.drag {
                 let moved_enough = pointer.map(|c| (c[0] - start[0]).hypot(c[1] - start[1]) > 3.0 / s * 1.0).unwrap_or(false);
@@ -1101,6 +1484,12 @@ impl EcarteApp {
                     Tool::Capital if resp.clicked() => {
                         self.place_capital(&view, p);
                     }
+                    Tool::Bucket if resp.clicked() || resp.secondary_clicked() => {
+                        self.bucket_at(&view, p, resp.secondary_clicked());
+                    }
+                    Tool::Calib if resp.clicked() => {
+                        self.place_calib_point(&view, p);
+                    }
                     Tool::City if resp.double_clicked() => {
                         self.city_open = true;
                     }
@@ -1111,8 +1500,14 @@ impl EcarteApp {
                                 let name = c.name_fr.clone();
                                 if resp.secondary_clicked() {
                                     self.doc.map.country_colors.remove(&iso);
+                                    self.doc.map.country_patterns.remove(&iso);
                                 } else {
-                                    self.doc.map.country_colors.insert(iso, self.paint_color);
+                                    self.doc.map.country_colors.insert(iso.clone(), self.paint_color);
+                                    if self.paint_pattern == Pattern::Solid {
+                                        self.doc.map.country_patterns.remove(&iso);
+                                    } else {
+                                        self.doc.map.country_patterns.insert(iso, self.paint_pattern);
+                                    }
                                 }
                                 self.status = name;
                             }
@@ -1137,6 +1532,43 @@ impl EcarteApp {
         });
         let typing = ctx.egui_wants_keyboard_input();
         if !typing {
+            // Flèches : déplacent l'élément sélectionné (Maj = ×10), sinon la carte.
+            // + / - : zoom ; Origine (ou 0) : monde entier.
+            let (arrows, zin, zout, home) = ctx.input(|i| {
+                let step = if i.modifiers.shift { 10.0 } else { 1.0 };
+                let mut d = [0.0f32; 2];
+                if i.key_pressed(egui::Key::ArrowLeft) { d[0] -= step; }
+                if i.key_pressed(egui::Key::ArrowRight) { d[0] += step; }
+                if i.key_pressed(egui::Key::ArrowUp) { d[1] -= step; }
+                if i.key_pressed(egui::Key::ArrowDown) { d[1] += step; }
+                (
+                    d,
+                    !i.modifiers.command && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+                    !i.modifiers.command && i.key_pressed(egui::Key::Minus),
+                    i.key_pressed(egui::Key::Home) || (!i.modifiers.command && i.key_pressed(egui::Key::Num0)),
+                )
+            });
+            if arrows != [0.0, 0.0] {
+                if let Some(id) = self.selected {
+                    if let Some(it) = self.doc.items.iter().find(|i| i.id == id).cloned() {
+                        let moved = scene::moved(&view, &it, arrows[0], arrows[1]);
+                        if let Some(it) = self.doc.item_mut(id) {
+                            it.kind = moved.kind;
+                        }
+                    }
+                } else {
+                    self.pan_by(&view, -arrows[0] * 4.0, -arrows[1] * 4.0);
+                }
+            }
+            if zin {
+                self.zoom_at(&view, 1.25, None);
+            }
+            if zout {
+                self.zoom_at(&view, 0.8, None);
+            }
+            if home {
+                self.reset_view();
+            }
             if del {
                 self.delete_selected();
             }
@@ -1163,6 +1595,7 @@ impl EcarteApp {
                 (egui::Key::M, Tool::Capital),
                 (egui::Key::V, Tool::City),
                 (egui::Key::K, Tool::Paint),
+                (egui::Key::B, Tool::Bucket),
             ];
             ctx.input(|i| {
                 if !i.modifiers.command {
@@ -1179,13 +1612,60 @@ impl EcarteApp {
         }
         if esc {
             self.draft.clear();
+            self.calib_target = None;
+            self.crop_start = None;
             self.tool = Tool::Select;
         }
-        if save {
+        let (save_as, new, export, import, dup) = ctx.input(|i| {
+            let c = i.modifiers.command;
+            (
+                c && i.modifiers.shift && i.key_pressed(egui::Key::S),
+                c && i.key_pressed(egui::Key::N),
+                c && i.key_pressed(egui::Key::E),
+                c && i.key_pressed(egui::Key::I),
+                c && i.key_pressed(egui::Key::D),
+            )
+        });
+        if save_as {
+            self.save(true);
+        } else if save {
             self.save(false);
         }
         if open {
-            self.open();
+            self.request(Pending::Open(None));
+        }
+        if new {
+            self.request(Pending::New);
+        }
+        if export {
+            self.start_export();
+        }
+        if import {
+            self.pick_base();
+        }
+        if dup && !typing {
+            self.duplicate_selected();
+        }
+
+        // ------- fond importé : points de calage et rectangle de recadrage
+        if let Some(img) = &self.doc.map.image {
+            if self.tab == Tab::Fond || tool == Tool::Calib {
+                let red = Color32::from_rgb(220, 30, 30);
+                for (i, cp) in img.points.iter().enumerate() {
+                    // position du pixel cliqué (croix) et position calée du lieu (rond)
+                    if let Some(q) = view.project(cp.lon, cp.lat, false) {
+                        let c = xf.to_screen(q);
+                        painter.circle_stroke(c, 6.0, epaint::Stroke::new(2.0, red));
+                        painter.text(c + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, format!("{} {}", i + 1, cp.name), FontId::proportional(13.0), red);
+                    }
+                }
+            }
+            if let (Tool::Crop, Some(a), Some(h)) = (tool, self.crop_start, resp.hover_pos()) {
+                if let Some(pa) = img.px_to_page(&view, a.0, a.1) {
+                    let r = Rect::from_two_pos(xf.to_screen(pa), h);
+                    painter.rect_stroke(r, 0.0, epaint::Stroke::new(2.0, Color32::from_rgb(40, 120, 255)), epaint::StrokeKind::Middle);
+                }
+            }
         }
 
         // ------- surcouches : sélection et brouillon
@@ -1212,7 +1692,7 @@ impl EcarteApp {
                 painter.circle_filled(*p, 3.0, Color32::from_rgb(40, 120, 255));
             }
         }
-        if tool == Tool::Paint {
+        if tool == Tool::Paint || tool == Tool::Bucket {
             if let Some(h) = resp.hover_pos() {
                 painter.circle_filled(h + Vec2::new(14.0, 14.0), 7.0, c32(self.paint_color));
             }
@@ -1228,7 +1708,7 @@ impl EcarteApp {
             return;
         }
         let id = if tool == Tool::Polygon {
-            self.doc.add_item("Polygone", stroke, fill, w, Kind::Polygon { pts })
+            self.doc.add_item("Polygone", stroke, fill, w, Kind::Polygon { pts, holes: vec![] })
         } else {
             self.doc.add_item("Polyligne", stroke, [0, 0, 0, 0], w, Kind::Line { pts, arrow_start: false, arrow_end: false, geodesic: false })
         };
@@ -1257,22 +1737,37 @@ impl eframe::App for EcarteApp {
 
         self.poll_data(&ctx);
         self.poll_updates(&ctx);
+        self.handle_drops(&ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.modified() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm = Some(Pending::Quit);
+        }
+        {
+            let name = self.path.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("sans titre");
+            let title = format!("{}{name} — E-cart-é", if self.modified() { "• " } else { "" });
+            if ctx.input(|i| i.viewport().title.as_deref() != Some(title.as_str())) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+            }
+        }
 
         egui::Panel::top("menu").show_inside(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("Fichier", |ui| {
-                    if ui.button("Nouveau").clicked() {
-                        self.set_doc(Document::default());
-                        self.path = None;
+                    if ui.button("Nouveau  Ctrl+N").clicked() {
+                        self.request(Pending::New);
                     }
                     if ui.button("Ouvrir…  Ctrl+O").clicked() {
-                        self.open();
+                        self.request(Pending::Open(None));
                     }
                     if ui.button("Enregistrer  Ctrl+S").clicked() {
                         self.save(false);
                     }
-                    if ui.button("Enregistrer sous…").clicked() {
+                    if ui.button("Enregistrer sous…  Ctrl+Maj+S").clicked() {
                         self.save(true);
+                    }
+                    ui.separator();
+                    if ui.button("Importer un fond de carte…  Ctrl+I").clicked() {
+                        self.pick_base();
                     }
                     ui.separator();
                     for (f, n) in [(Format::Png, "Exporter en PNG…"), (Format::Jpg, "Exporter en JPG…"), (Format::Svg, "Exporter en SVG…")] {
@@ -1283,7 +1778,10 @@ impl eframe::App for EcarteApp {
                     }
                     ui.separator();
                     if ui.button("Quitter").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.request(Pending::Quit);
+                        if self.allow_close {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                     }
                 });
                 ui.menu_button("Édition", |ui| {
@@ -1294,7 +1792,7 @@ impl eframe::App for EcarteApp {
                         self.do_redo();
                     }
                     ui.separator();
-                    if ui.button("Dupliquer").clicked() {
+                    if ui.button("Dupliquer  Ctrl+D").clicked() {
                         self.duplicate_selected();
                     }
                     if ui.button("Supprimer  Suppr").clicked() {
@@ -1308,7 +1806,9 @@ impl eframe::App for EcarteApp {
                 });
                 ui.menu_button("Aide", |ui| {
                     ui.label("E-cart-é — cartes thématiques");
-                    ui.label("Molette : zoom · outil ✋ ou clic milieu : déplacer");
+                    ui.label("Molette : zoom vers le curseur · outil ✋, clic milieu ou glisser dans le vide : déplacer");
+                    ui.label("Flèches : déplacer la carte (ou l'élément sélectionné, Maj = ×10) · + / - : zoom · Origine : monde entier");
+                    ui.label("Glisser un fichier sur la fenêtre : ouvrir une carte ou importer un fond");
                     ui.label("Polygone/polyligne : double-clic ou Entrée pour finir");
                     ui.label("Données : Natural Earth (domaine public)");
                     ui.separator();
@@ -1340,7 +1840,9 @@ impl eframe::App for EcarteApp {
                 ui.label(&self.status);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let name = self.path.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("sans titre");
-                    ui.label(name);
+                    ui.label(if self.modified() { format!("{name} (modifié)") } else { name.to_string() });
+                    ui.separator();
+                    ui.label(format!("{} · zoom ×{:.1}", self.doc.map.proj.label(), self.doc.map.zoom));
                 });
             });
         });
@@ -1373,8 +1875,8 @@ impl eframe::App for EcarteApp {
                 ui.separator();
                 ui.label("Style");
                 ui.horizontal_wrapped(|ui| {
-                    ui.color_edit_button_srgba_unmultiplied(&mut self.cur_stroke).on_hover_text("Contour");
-                    ui.color_edit_button_srgba_unmultiplied(&mut self.cur_fill).on_hover_text("Remplissage");
+                    color_btn(ui, &mut self.cur_stroke).on_hover_text("Contour");
+                    color_btn(ui, &mut self.cur_fill).on_hover_text("Remplissage");
                 });
                 ui.add(egui::DragValue::new(&mut self.cur_width).range(0.5..=20.0).speed(0.1).prefix("trait "));
                 if self.tool == Tool::Capital {
@@ -1386,16 +1888,26 @@ impl eframe::App for EcarteApp {
                         self.city_open = true;
                     }
                 }
-                if self.tool == Tool::Paint {
-                    ui.label("Couleur du pays");
-                    ui.color_edit_button_srgba_unmultiplied(&mut self.paint_color);
+                if self.tool == Tool::Paint || self.tool == Tool::Bucket {
+                    ui.label(if self.tool == Tool::Paint { "Couleur du pays" } else { "Couleur de l'aplat" });
+                    color_btn(ui, &mut self.paint_color);
+                    pattern_combo(ui, "paintpat", &mut self.paint_pattern);
+                }
+                if self.tool == Tool::Bucket {
+                    if self.doc.map.image.as_ref().is_some_and(|i| i.points.len() < 2) {
+                        ui.small("Fond non calé : calez-le (2 villes) pour des aplats justes.")
+                            .on_hover_text("Les aplats sont enregistrés en coordonnées géographiques : ils suivent la carte quand on zoome ou change de projection.");
+                    }
+                    ui.label("Refermer");
+                    ui.add(egui::DragValue::new(&mut self.fill_gap).range(0..=6).suffix(" px"))
+                        .on_hover_text("Augmentez si l'aplat « fuit » par une coupure d'un trait (frontière en pointillés…)");
                 }
             });
         });
 
         egui::Panel::right("props").resizable(true).default_size(310.0).size_range(200.0..=700.0).show_inside(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (t, n) in [(Tab::Map, "Carte"), (Tab::Page, "Page"), (Tab::Items, "Éléments"), (Tab::Legend, "Légende"), (Tab::Data, "Données"), (Tab::Export, "Export")] {
+                for (t, n) in [(Tab::Map, "Carte"), (Tab::Page, "Page"), (Tab::Items, "Éléments"), (Tab::Legend, "Légende"), (Tab::Fond, "Fond importé"), (Tab::Data, "Données"), (Tab::Export, "Export")] {
                     ui.selectable_value(&mut self.tab, t, n);
                 }
             });
@@ -1405,6 +1917,7 @@ impl eframe::App for EcarteApp {
                 Tab::Page => self.panel_page(ui),
                 Tab::Items => self.panel_items(ui),
                 Tab::Legend => self.panel_legend(ui),
+                Tab::Fond => self.panel_fond(ui),
                 Tab::Data => self.panel_data(ui),
                 Tab::Export => self.panel_export(ui),
             });
@@ -1413,6 +1926,7 @@ impl eframe::App for EcarteApp {
         egui::CentralPanel::default().show_inside(ui, |ui| self.canvas(ui));
         self.city_window(&ctx);
         self.update_popup(&ctx);
+        self.confirm_window(&ctx);
 
         // suivi des modifications -> annuler/rétablir groupé + reconstruction du cache
         if self.doc != self.snapshot {
@@ -1595,8 +2109,8 @@ impl EcarteApp {
             if ls.enabled {
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
-                    ui.color_edit_button_srgba_unmultiplied(&mut ls.stroke);
-                    ui.color_edit_button_srgba_unmultiplied(&mut ls.fill);
+                    color_btn(ui, &mut ls.stroke);
+                    color_btn(ui, &mut ls.fill);
                     ui.add(egui::Slider::new(&mut ls.width, 0.0..=4.0).text("trait"));
                 });
             }
@@ -1709,6 +2223,14 @@ fn draw_tool_icon(p: &egui::Painter, r: Rect, tool: Tool, c: Color32) {
             p.line_segment([pt(0.76, 0.5), pt(0.98, 0.5)], st);
             p.circle_filled(r.center(), r.width() * 0.09, c);
         }
+        Tool::Bucket => {
+            // seau incliné + goutte
+            add(epaint::Shape::convex_polygon(vec![pt(0.15, 0.35), pt(0.55, 0.05), pt(0.9, 0.5), pt(0.5, 0.8)], Color32::TRANSPARENT, st));
+            p.circle_filled(pt(0.85, 0.85), r.width() * 0.12, c);
+        }
+        Tool::Calib | Tool::Crop => {
+            p.rect_stroke(r.shrink(2.0), 0.0, st, epaint::StrokeKind::Inside);
+        }
         Tool::Paint => {
             p.line_segment([pt(0.95, 0.05), pt(0.45, 0.55)], epaint::Stroke::new(3.0, c));
             add(epaint::Shape::convex_polygon(vec![pt(0.5, 0.45), pt(0.6, 0.6), pt(0.1, 0.98), pt(0.02, 0.88)], c, epaint::Stroke::NONE));
@@ -1717,6 +2239,71 @@ fn draw_tool_icon(p: &egui::Painter, r: Rect, tool: Tool, c: Color32) {
 }
 
 impl EcarteApp {
+    /// Outil « Aplat » : clic dans une zone fermée du fond importé -> polygone coloré posé
+    /// sous le fond (ses traits restent visibles). Clic sur un aplat existant : nouvelle
+    /// couleur ou nouveau motif ; clic droit : effacer.
+    fn bucket_at(&mut self, view: &View, p: P, erase: bool) {
+        let hit = self
+            .doc
+            .items
+            .iter()
+            .rev()
+            .find(|it| it.visible && it.below && scene::polygon_contains(view, it, p))
+            .map(|it| it.id);
+        if let Some(id) = hit {
+            if erase {
+                self.doc.items.retain(|i| i.id != id);
+                if self.selected == Some(id) {
+                    self.selected = None;
+                }
+                self.status = "Aplat effacé".into();
+            } else if let Some(it) = self.doc.item_mut(id) {
+                it.fill = self.paint_color;
+                it.pattern = self.paint_pattern;
+                self.status = "Aplat recoloré".into();
+            }
+            return;
+        }
+        if erase {
+            return;
+        }
+        let Some(img) = self.doc.map.image.as_ref().filter(|i| i.visible) else {
+            self.status = "Importez d'abord un fond de carte (Ctrl+I) : l'outil aplat remplit ses zones fermées.".into();
+            return;
+        };
+        let Some((u, v)) = img.page_to_px(view, p) else { return };
+        if img.px_to_geo(u, v).is_none() {
+            self.status = "Cet endroit est hors du globe pour le calage actuel : calez d'abord le fond (onglet Fond importé, 2 villes).".into();
+            return;
+        }
+        let t = std::time::Instant::now();
+        let Some(rings) = crate::basemap::region_at(img, u, v, self.fill_gap) else {
+            self.status = "Pas de zone fermée à cet endroit.".into();
+            return;
+        };
+        let (outer, holes) = crate::basemap::region_geo(img, &rings);
+        let to_pos = |r: Vec<(f64, f64)>| -> Vec<Pos> { r.into_iter().map(|(lon, lat)| Pos::Geo { lon, lat }).collect() };
+        if outer.is_none() && holes.is_empty() {
+            self.status = "Zone hors de la carte.".into();
+            return;
+        }
+        // extérieur vide = tout le globe sauf les trous (océan d'un fond sans contour du monde)
+        let pts = outer.map(to_pos).unwrap_or_default();
+        let holes: Vec<Vec<Pos>> = holes.into_iter().map(to_pos).collect();
+        let id = self.doc.add_item("Aplat", [0, 0, 0, 0], self.paint_color, 0.0, Kind::Polygon { pts, holes });
+        // Les aplats restent sous les autres éléments (textes, points…).
+        if let Some(i) = self.doc.items.iter().position(|i| i.id == id) {
+            let mut item = self.doc.items.remove(i);
+            item.pattern = self.paint_pattern;
+            item.below = true;
+            let at = self.doc.items.iter().position(|i| !i.below).unwrap_or(self.doc.items.len());
+            self.doc.items.insert(at, item);
+        }
+        let n: usize = rings.iter().map(|r| r.len()).sum();
+        self.status = format!("Aplat ajouté ({n} sommets, {} ms). Fuite ? Annulez (Ctrl+Z) et augmentez « Refermer les traits ».", t.elapsed().as_millis());
+        logs::info(&format!("aplat : {n} sommets"));
+    }
+
     /// Outil « Capitale » : clic sur un pays -> point (et nom) à sa capitale, modifiable ensuite.
     fn place_capital(&mut self, view: &View, p: P) {
         let Some((lo, la)) = view.unproject(p) else { return };
@@ -2207,4 +2794,219 @@ fn clean_path(pts: &[P], closed: bool) -> Vec<P> {
         v = v.into_iter().zip(keep).filter(|(_, k)| *k).map(|(p, _)| p).collect();
     }
     v
+}
+
+// ------------------------------------------------------------ Fond de carte importé
+
+impl EcarteApp {
+    /// Outil « Calage » : le clic donne le pixel de l'image où se trouve le lieu attendu.
+    fn place_calib_point(&mut self, view: &View, p: P) {
+        let Some(target) = self.calib_target.clone() else {
+            self.status = "Choisissez d'abord une ville dans l'onglet Fond.".into();
+            self.tool = Tool::Select;
+            return;
+        };
+        let Some(img) = self.doc.map.image.as_mut() else { return };
+        let Some((u, v)) = img.page_to_px(view, p) else {
+            self.status = "Cliquez sur l'image du fond.".into();
+            return;
+        };
+        img.points.push(crate::basemap::CtrlPoint { u, v, ..target });
+        let n = img.points.len();
+        self.calib_target = None;
+        self.tool = Tool::Select;
+        if n >= 2 {
+            match img.calibrate(view) {
+                Some(_) => {
+                    let err = img.residual_km().map(|e| format!(" — écart moyen ≈ {e:.0} km")).unwrap_or_default();
+                    self.status = format!("Fond calé sur {n} points{err}.");
+                    // Une fois calé, le fond généré peut servir de contrôle.
+                    self.doc.map.graticule.labels = true;
+                }
+                None => self.status = "Calage impossible : points confondus ?".into(),
+            }
+        } else {
+            self.status = "Point enregistré. Ajoutez au moins un second point éloigné du premier.".into();
+        }
+    }
+
+    fn panel_fond(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Fond de carte importé");
+        ui.label("Image (PNG, JPG), SVG ou PDF : un fond fourni par le professeur, d-maps, etc. Vous pouvez aussi glisser le fichier sur la fenêtre.");
+        ui.horizontal(|ui| {
+            if ui.button("Importer un fond…  Ctrl+I").clicked() {
+                self.pick_base();
+            }
+            if self.doc.map.image.is_some() && ui.button("Retirer").clicked() {
+                self.doc.map.image = None;
+                self.doc.map.show_base = true;
+                self.calib_target = None;
+            }
+        });
+        let view = View::new(&self.doc);
+        let Some(img) = self.doc.map.image.as_mut() else {
+            ui.separator();
+            ui.label("Conseil : choisissez d'abord la projection du fond (onglet Carte, par ex. « Bertin 1953 » pour les fonds d-maps du monde), puis calez-le sur 2 à 4 villes : les pays coloriés, villes et capitales se placeront alors au bon endroit.");
+            return;
+        };
+        ui.label(format!("{} — {} × {} px", img.name, img.w, img.h));
+        let mut reimport: Option<usize> = None;
+        if self.pdf_pages > 1 && img.source.to_ascii_lowercase().ends_with(".pdf") {
+            ui.horizontal(|ui| {
+                ui.label("Page du PDF");
+                let mut pg = img.page + 1;
+                if ui.add(egui::DragValue::new(&mut pg).range(1..=self.pdf_pages)).changed() {
+                    reimport = Some(pg - 1);
+                }
+                ui.label(format!("/ {}", self.pdf_pages));
+            });
+        }
+        ui.separator();
+        ui.heading("Affichage");
+        ui.checkbox(&mut img.visible, "Afficher le fond importé");
+        ui.add(egui::Slider::new(&mut img.opacity, 0.05..=1.0).text("opacité"));
+        ui.checkbox(&mut img.white_transparent, "Blanc transparent (les couleurs passent dessous)");
+        ui.checkbox(&mut img.above, "Au-dessus du fond généré");
+        ui.checkbox(&mut self.doc.map.show_base, "Afficher le fond généré (océans, terres, frontières)");
+        ui.small("Les pays coloriés (outil pinceau) restent visibles même si le fond généré est masqué.");
+        if ui.button("Colorier des zones (outil Aplat, B)").on_hover_text("Clic dans une zone fermée de l'image : pays, région, océan… avec couleur et motif (hachures, points…).").clicked() {
+            self.tool = Tool::Bucket;
+        }
+
+        ui.separator();
+        ui.heading("Recadrage");
+        ui.horizontal(|ui| {
+            let labels = ["G", "H", "D", "B"];
+            for (k, l) in labels.iter().enumerate() {
+                let mut pc = img.crop[k] * 100.0;
+                if ui.add(egui::DragValue::new(&mut pc).range(0.0..=100.0).speed(0.2).max_decimals(1).prefix(format!("{l} ")).suffix(" %")).changed() {
+                    img.crop[k] = pc / 100.0;
+                }
+            }
+        });
+        let mut crop_tool = false;
+        let mut fit = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Tracer à la souris").on_hover_text("Glissez sur la carte pour délimiter la partie à garder").clicked() {
+                crop_tool = true;
+            }
+            if ui.button("Détecter le cadre").clicked() {
+                if let Some(d) = crate::basemap::decoded(&img.data, false) {
+                    match crate::basemap::detect_frame(&d) {
+                        Some(c) => img.crop = c,
+                        None => self.status = "Aucun cadre détecté.".into(),
+                    }
+                }
+            }
+            if ui.button("Image entière").clicked() {
+                img.crop = [0.0, 0.0, 1.0, 1.0];
+            }
+        });
+
+        ui.separator();
+        ui.heading("Position");
+        let mut fit_page = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Ajuster au cadre").on_hover_text("Pose le fond dans le cadre de la carte, sans calage").clicked() {
+                fit = true;
+            }
+            if ui.button("Adapter la page au fond").on_hover_text("Donne au cadre les proportions du fond").clicked() {
+                fit_page = true;
+            }
+        });
+
+        ui.separator();
+        ui.heading("Calage géographique");
+        ui.label(format!("Projection du calage : {}", img.calib.proj.label()));
+        ui.small("1. Choisissez dans l'onglet Carte la projection du fond.  2. Pour chaque point : choisissez une ville, puis cliquez sur sa position dans l'image. 2 points suffisent ; 3 ou plus corrigent les déformations.");
+        let mut del: Option<usize> = None;
+        for (i, cp) in img.points.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{}. {} ({:.2}°, {:.2}°)", i + 1, cp.name, cp.lon, cp.lat));
+                if ui.small_button("x").clicked() {
+                    del = Some(i);
+                }
+            });
+        }
+        let mut recal = false;
+        if let Some(i) = del {
+            img.points.remove(i);
+            recal = img.points.len() >= 2;
+        }
+        if let Some(e) = img.residual_km() {
+            ui.label(format!("Écart moyen des points : ≈ {e:.0} km"));
+        }
+        let mut start: Option<crate::basemap::CtrlPoint> = None;
+        match &self.calib_target {
+            Some(t) => {
+                ui.colored_label(Color32::from_rgb(220, 120, 20), format!("Cliquez sur « {} » dans l'image… (Échap pour annuler)", t.name));
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.label("Ville");
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.calib_query).hint_text("Paris, Tokyo…").desired_width(150.0));
+                    // Entrée : prend la première ville proposée.
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some(c) = data::find_cities(&self.calib_query, 1).into_iter().next() {
+                            start = Some(crate::basemap::CtrlPoint { name: c.name_fr.clone(), lon: c.lon, lat: c.lat, u: 0.0, v: 0.0 });
+                        }
+                    }
+                });
+                if !self.calib_query.trim().is_empty() {
+                    for c in data::find_cities(&self.calib_query, 6) {
+                        if ui.button(format!("{} — {}", c.name_fr, c.country)).clicked() {
+                            start = Some(crate::basemap::CtrlPoint { name: c.name_fr.clone(), lon: c.lon, lat: c.lat, u: 0.0, v: 0.0 });
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.label("ou lon");
+                    ui.add(egui::DragValue::new(&mut self.calib_lon).speed(0.1).range(-180.0..=180.0));
+                    ui.label("lat");
+                    ui.add(egui::DragValue::new(&mut self.calib_lat).speed(0.1).range(-90.0..=90.0));
+                    if ui.button("Placer").clicked() {
+                        start = Some(crate::basemap::CtrlPoint { name: format!("{:.1}°, {:.1}°", self.calib_lon, self.calib_lat), lon: self.calib_lon, lat: self.calib_lat, u: 0.0, v: 0.0 });
+                    }
+                });
+            }
+        }
+        if !img.points.is_empty() && ui.button("Effacer les points de calage").clicked() {
+            img.points.clear();
+        }
+        if recal {
+            img.calibrate(&view);
+        }
+        if crop_tool {
+            self.tool = Tool::Crop;
+            self.status = "Glissez sur la carte pour délimiter la partie du fond à garder.".into();
+        }
+        if let Some(t) = start {
+            self.status = format!("Cliquez sur « {} » dans l'image du fond.", t.name);
+            self.calib_target = Some(t);
+            self.calib_query.clear();
+            self.tool = Tool::Calib;
+        }
+        if fit_page {
+            let [u0, v0, u1, v1] = img.crop_px();
+            let ratio = ((u1 - u0) / (v1 - v0)) as f32;
+            let m = self.doc.page.margins;
+            let fw = self.doc.page.w - m[0] - m[2];
+            self.doc.page.h = (fw / ratio + m[1] + m[3]).clamp(200.0, 8000.0);
+            fit = true;
+        }
+        if fit {
+            self.doc.map.zoom = 1.0;
+            self.doc.map.pan = [0.0, 0.0];
+            let view = View::new(&self.doc);
+            if let Some(img) = self.doc.map.image.as_mut() {
+                img.fit_to_frame(&view);
+                img.points.clear();
+            }
+        }
+        if let Some(pg) = reimport {
+            if let Some(src) = self.doc.map.image.as_ref().map(|i| PathBuf::from(&i.source)) {
+                self.import_base(src, pg);
+            }
+        }
+    }
 }

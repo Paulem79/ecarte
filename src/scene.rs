@@ -20,6 +20,8 @@ pub enum Prim {
     Circle { c: P, r: f32, fill: Option<Rgba>, stroke: Option<Stroke> },
     /// `pos` = point d'ancrage ; centré verticalement sur `pos.y`.
     Text { pos: P, text: String, size: f32, color: Rgba, align: HAlign, rot: f32, bold: bool, italic: bool, halo: Option<Rgba> },
+    /// Fond importé : maillage texturé (`verts` en pixels de page, `uvs` en 0..1 de l'image entière).
+    Image(crate::basemap::ImagePrim),
     ClipBegin([f32; 4]),
     ClipEnd,
 }
@@ -47,19 +49,31 @@ impl View {
         let proj = Proj::new(params);
         // `params.lat0` est la latitude réellement utilisée par la projection
         // (ramenée à ±90° en polaire) : le centre du disque reste le pôle.
-        let (cx, cy) = proj.forward(m.center_lon, params.lat0, true).unwrap_or((0.0, 0.0));
+        let (cx, cy) = match m.proj.home_xy() {
+            Some(h) => h,
+            None => proj.forward(m.center_lon, params.lat0, true).unwrap_or((0.0, 0.0)),
+        };
+        let (cx, cy) = (cx + m.pan[0], cy + m.pan[1]);
         let (ew, eh) = m.proj.fit_extent();
         let fr = doc.frame_rect();
         let base = (fr[2] as f64 / ew).min(fr[3] as f64 / eh) * 0.98;
         View { params, proj, scale: base * m.zoom.max(0.01), cx, cy, frame: fr }
     }
 
-    fn xy_to_page(&self, x: f64, y: f64) -> P {
+    pub fn xy_to_page(&self, x: f64, y: f64) -> P {
         let f = self.frame;
         [
             (f[0] as f64 + f[2] as f64 / 2.0 + (x - self.cx) * self.scale) as f32,
             (f[1] as f64 + f[3] as f64 / 2.0 - (y - self.cy) * self.scale) as f32,
         ]
+    }
+
+    pub fn page_to_xy(&self, p: P) -> (f64, f64) {
+        let f = self.frame;
+        (
+            self.cx + (p[0] as f64 - f[0] as f64 - f[2] as f64 / 2.0) / self.scale,
+            self.cy - (p[1] as f64 - f[1] as f64 - f[3] as f64 / 2.0) / self.scale,
+        )
     }
 
     pub fn project(&self, lon: f64, lat: f64, clamp: bool) -> Option<P> {
@@ -68,10 +82,36 @@ impl View {
         if p[0].is_finite() && p[1].is_finite() { Some(p) } else { None }
     }
 
+    /// Projette des coordonnées du repère de découpage (voir `Proj::to_frame`).
+    fn project_frame(&self, lon: f64, lat: f64, clamp: bool) -> Option<P> {
+        let (x, y) = self.proj.forward_frame(lon, lat, clamp)?;
+        let p = self.xy_to_page(x, y);
+        if p[0].is_finite() && p[1].is_finite() { Some(p) } else { None }
+    }
+
+    /// Longitude centrale (dans le repère de découpage) de la bande [-180°, +180°] lorsque
+    /// le monde est coupé le long d'un méridien ; `None` pour les vues sans coupure.
+    fn band(&self) -> Option<f64> {
+        if self.params.proj.is_banded() {
+            Some(self.params.lon0)
+        } else if self.params.proj.is_oblique() {
+            Some(0.0)
+        } else {
+            None
+        }
+    }
+
+    /// Vrai si le segment géographique a→b franchit la coupure d'une projection oblique.
+    fn crosses_cut(&self, a: (f64, f64), b: (f64, f64)) -> bool {
+        if !self.params.proj.is_oblique() {
+            return false;
+        }
+        let (fa, fb) = (self.proj.to_frame(a.0, a.1), self.proj.to_frame(b.0, b.1));
+        (fa.0 - fb.0).abs() > 180.0
+    }
+
     pub fn unproject(&self, p: P) -> Option<(f64, f64)> {
-        let f = self.frame;
-        let x = self.cx + (p[0] as f64 - f[0] as f64 - f[2] as f64 / 2.0) / self.scale;
-        let y = self.cy - (p[1] as f64 - f[1] as f64 - f[3] as f64 / 2.0) / self.scale;
+        let (x, y) = self.page_to_xy(p);
         self.proj.inverse(x, y)
     }
 
@@ -173,12 +213,12 @@ fn nice(v: f64) -> f64 {
 
 // ---------------------------------------------------------------- Anneaux géographiques
 
-fn unwrap_ring(ring: &Ring, lon0: f64) -> Vec<(f64, f64)> {
+fn unwrap_ring(ring: &[(f64, f64)], lon0: f64) -> Vec<(f64, f64)> {
     let mut out = Vec::with_capacity(ring.len());
     let mut shift = 0.0;
     let mut prev: Option<f64> = None;
     for p in ring {
-        let raw = p[0] as f64;
+        let raw = p.0;
         let lon = match prev {
             None => {
                 let base = lon0 + wrap_lon(raw - lon0);
@@ -199,9 +239,56 @@ fn unwrap_ring(ring: &Ring, lon0: f64) -> Vec<(f64, f64)> {
             }
         };
         prev = Some(lon);
-        out.push((lon, p[1] as f64));
+        out.push((lon, p.1));
     }
     out
+}
+
+fn ring_f64(r: &Ring) -> Vec<(f64, f64)> {
+    r.iter().map(|p| (p[0] as f64, p[1] as f64)).collect()
+}
+
+/// Ajoute des sommets intermédiaires aux arêtes plus longues que `step` degrés, pour que
+/// les arêtes rectilignes en lon/lat (frontières le long d'un parallèle…) se courbent
+/// correctement dans les projections où elles ne sont pas droites.
+fn densify(pts: &[(f64, f64)], step: f64, closed: bool) -> Vec<(f64, f64)> {
+    let n = pts.len();
+    if n < 2 {
+        return pts.to_vec();
+    }
+    let segs = if closed { n } else { n - 1 };
+    let mut out = Vec::with_capacity(n + 8);
+    for i in 0..segs {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        out.push(a);
+        let d = (b.0 - a.0).abs().max((b.1 - a.1).abs());
+        // Une arête de plus de 180° en longitude est la fermeture d'un anneau qui fait le
+        // tour du pôle (Antarctique) : ses extrémités sont le même point, on ne l'étire pas.
+        if d > step && (b.0 - a.0).abs() <= 180.0 {
+            let k = (d / step).ceil() as usize;
+            for j in 1..k {
+                let t = j as f64 / k as f64;
+                out.push((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)));
+            }
+        }
+    }
+    if !closed {
+        out.push(pts[n - 1]);
+    }
+    out
+}
+
+/// Anneau géographique -> repère de découpage, longitudes continues autour de la bande.
+fn frame_pts(view: &View, pts: &[(f64, f64)], closed: bool) -> Vec<(f64, f64)> {
+    let lon0 = view.params.lon0;
+    let geo = unwrap_ring(pts, lon0);
+    let geo = if view.params.proj == Projection::Equirectangular { geo } else { densify(&geo, 2.0, closed) };
+    if view.params.proj.is_oblique() {
+        let f: Vec<(f64, f64)> = geo.iter().map(|&(lo, la)| view.proj.to_frame(lo, la)).collect();
+        unwrap_ring(&f, 0.0)
+    } else {
+        geo
+    }
 }
 
 fn clip_side(inp: &[(f64, f64)], edge: f64, keep_ge: bool) -> Vec<(f64, f64)> {
@@ -228,100 +315,328 @@ fn clip_band(r: &[(f64, f64)], lo: f64, hi: f64) -> Vec<(f64, f64)> {
     if a.is_empty() { a } else { clip_side(&a, hi, false) }
 }
 
-fn project_ring(view: &View, r: &[(f64, f64)]) -> Vec<P> {
-    let pts: Vec<P> = r.iter().filter_map(|&(lo, la)| view.project(lo, la, true)).collect();
+/// Découpe un anneau projeté par un disque (Sutherland–Hodgman circulaire).
+///
+/// En projection stéréographique (antipode à l'infini) ou conique conforme
+/// (pôle singulier), un pays qui enveloppe le point singulier verrait ses
+/// sommets projetés très loin et son remplissage recouvrir toute la carte. On
+/// découpe donc le contour au disque de rayon `CONFORMAL_CLIP_RADIUS` avant de
+/// le remplir, en suivant l'arc du limbe entre deux crossings pour ne pas
+/// laisser de corde traverser le cadre.
+fn clip_to_disk(ring: &[P], center: P, r: f64, center_in_geo: bool) -> Vec<P> {
+    let n = ring.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let inside = |p: P| {
+        let dx = p[0] as f64 - center[0] as f64;
+        let dy = p[1] as f64 - center[1] as f64;
+        dx * dx + dy * dy <= r * r
+    };
+    let mut out: Vec<P> = Vec::with_capacity(n + 8);
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        let (ia, ib) = (inside(a), inside(b));
+        if ia {
+            out.push(a);
+        }
+        if ia != ib {
+            let (ax, ay) = (a[0] as f64 - center[0] as f64, a[1] as f64 - center[1] as f64);
+            let (dx, dy) = (b[0] as f64 - a[0] as f64, b[1] as f64 - a[1] as f64);
+            let qa = dx * dx + dy * dy;
+            let qb = 2.0 * (ax * dx + ay * dy);
+            let qc = ax * ax + ay * ay - r * r;
+            let disc = qb * qb - 4.0 * qa * qc;
+            if qa > 0.0 && disc >= 0.0 {
+                let s = disc.sqrt();
+                let t1 = (-qb - s) / (2.0 * qa);
+                let t2 = (-qb + s) / (2.0 * qa);
+                let t = if (0.0..=1.0).contains(&t1) { t1 } else { t2 };
+                if (0.0..=1.0).contains(&t) {
+                    out.push([(a[0] as f64 + t * dx) as f32, (a[1] as f64 + t * dy) as f32]);
+                }
+            }
+        }
+    }
+    if out.len() < 3 {
+        return Vec::new();
+    }
+    // Relie les points situés sur le limbe par un arc (et non une corde).
+    let build = || {
+        let az = |p: P| (p[0] as f64 - center[0] as f64).atan2(center[1] as f64 - p[1] as f64);
+        let on_limb = |p: P| {
+            let dx = p[0] as f64 - center[0] as f64;
+            let dy = p[1] as f64 - center[1] as f64;
+            (dx * dx + dy * dy - r * r).abs() < 1e-3 * r * r
+        };
+        let mut arc: Vec<P> = Vec::with_capacity(out.len() + 16);
+        let n = out.len();
+        for i in 0..n {
+            let (a, b) = (out[i], out[(i + 1) % n]);
+            arc.push(a);
+            if on_limb(a) && on_limb(b) {
+                let (aa, bb) = (az(a), az(b));
+                let mut d = bb - aa;
+                while d > std::f64::consts::PI { d -= 2.0 * std::f64::consts::PI; }
+                while d < -std::f64::consts::PI { d += 2.0 * std::f64::consts::PI; }
+                let steps = (d.abs() * r as f64 / 6.0).ceil() as usize;
+                for k in 1..steps {
+                    let t = aa + d * (k as f64 / steps as f64);
+                    arc.push([
+                        (center[0] as f64 + r * t.sin()) as f32,
+                        (center[1] as f64 - r * t.cos()) as f32,
+                    ]);
+                }
+            }
+        }
+        arc
+    };
+    // Un contour projeté qui « avale » le centre alors que le pays ne contient
+    // pas géographiquement ce centre est un artefact de la singularité : son
+    // remplissage recouvrirait la carte. On l'abandonne.
+    let clipped = build();
+    if point_in_poly(center, &clipped) != center_in_geo {
+        return Vec::new();
+    }
+    decimate(clipped, 0.35)
+}
+
+fn project_ring(view: &View, r: &[(f64, f64)], center_in_geo: bool) -> Vec<P> {
+    let pts: Vec<P> = r.iter().filter_map(|&(lo, la)| view.project_frame(lo, la, true)).collect();
+    let singular = matches!(view.params.proj, Projection::Stereographic | Projection::LambertConic);
+    let pts = if singular {
+        let center = view.xy_to_page(0.0, 0.0);
+        clip_to_disk(&pts, center, CONFORMAL_CLIP_RADIUS * view.scale, center_in_geo)
+    } else if let Some(r) = limb_radius(view.params.proj) {
+        follow_limb(pts, view.xy_to_page(0.0, 0.0), r * view.scale)
+    } else {
+        pts
+    };
     decimate(pts, 0.35)
+}
+
+/// Rayon (unités projetées) du bord des projections en disque.
+fn limb_radius(p: Projection) -> Option<f64> {
+    match p {
+        Projection::Orthographic => Some(1.0),
+        Projection::AzimuthalEqualArea => Some(2.0),
+        Projection::Polar => Some(std::f64::consts::PI),
+        _ => None,
+    }
+}
+
+/// Près du bord d'un disque (face cachée ramenée sur le limbe, antipode étiré en cercle),
+/// deux sommets voisins peuvent être très éloignés : on les relie par l'arc du bord plutôt
+/// que par une corde qui traverserait la carte.
+fn follow_limb(pts: Vec<P>, c: P, r: f64) -> Vec<P> {
+    let n = pts.len();
+    if n < 2 {
+        return pts;
+    }
+    let polar = |p: P| {
+        let (dx, dy) = (p[0] as f64 - c[0] as f64, p[1] as f64 - c[1] as f64);
+        (dx.hypot(dy), dy.atan2(dx))
+    };
+    let mut out = Vec::with_capacity(n + 16);
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        out.push(a);
+        let ((ra, ta), (rb, tb)) = (polar(a), polar(b));
+        if ra < 0.9 * r || rb < 0.9 * r {
+            continue;
+        }
+        let mut d = tb - ta;
+        while d > std::f64::consts::PI {
+            d -= std::f64::consts::TAU;
+        }
+        while d < -std::f64::consts::PI {
+            d += std::f64::consts::TAU;
+        }
+        let steps = (d.abs() / 0.05).ceil() as usize;
+        for k in 1..steps {
+            let t = k as f64 / steps as f64;
+            let (rr, th) = (ra + (rb - ra) * t, ta + d * t);
+            out.push([(c[0] as f64 + rr * th.cos()) as f32, (c[1] as f64 + rr * th.sin()) as f32]);
+        }
+    }
+    out
 }
 
 fn poly_prims(view: &View, poly: &Poly, fill: Option<Rgba>, stroke: Option<Stroke>, out: &mut Vec<Prim>) {
     if poly.rings.is_empty() {
         return;
     }
-    let banded = view.params.proj.is_banded();
-    let lon0 = view.params.lon0;
-    let unwrapped: Vec<Vec<(f64, f64)>> = poly.rings.iter().map(|r| unwrap_ring(r, lon0)).collect();
-    let shifts: &[f64] = if banded { &[-360.0, 0.0, 360.0] } else { &[0.0] };
-    for &s in shifts {
-        let mut rings: Vec<Vec<P>> = Vec::new();
-        for (i, r) in unwrapped.iter().enumerate() {
-            let shifted: Vec<(f64, f64)> = r.iter().map(|p| (p.0 + s, p.1)).collect();
-            let ring = if banded {
-                let (lo, hi) = (lon0 - 180.0, lon0 + 180.0);
-                let mn = shifted.iter().fold(f64::MAX, |a, p| a.min(p.0));
-                let mx = shifted.iter().fold(f64::MIN, |a, p| a.max(p.0));
-                if mx < lo || mn > hi { Vec::new() } else { clip_band(&shifted, lo, hi) }
-            } else {
-                shifted
-            };
-            let pts = if ring.len() >= 3 { project_ring(view, &ring) } else { Vec::new() };
-            if pts.len() < 3 {
-                if i == 0 {
-                    break;
-                }
-                continue;
-            }
-            if i == 0 && !bbox_hits_rect(bbox(&pts), view.frame, 40.0) {
-                break;
-            }
-            rings.push(pts);
-        }
-        if !rings.is_empty() {
-            // En projection polaire, un pays qui contient le pôle opposé (l'Antarctique
-            // vue du pôle Nord) enveloppe tout le disque : on inverse son remplissage
-            // avec le limbe pour ne colorier que l'anneau qui lui correspond.
-            let center = view.xy_to_page(0.0, 0.0);
-            let inverted = view.params.proj.is_polar()
-                && view.params.lat0 >= 0.0 // pôle Nord : le pôle opposé est l'Antarctique
-                && fill.is_some()
-                && rings.first().is_some_and(|r| point_in_poly(center, r));
-            if inverted {
-                if let Some(limb) = sphere_outline(view) {
-                    let mut fill_rings = vec![limb];
-                    fill_rings.extend(rings.iter().cloned());
-                    out.push(Prim::Path { rings: fill_rings, closed: true, fill, stroke: None });
-                    out.push(Prim::Path { rings, closed: true, fill: None, stroke });
+    let proj = view.params.proj;
+    let (lon0, lat0) = (view.params.lon0, view.params.lat0.clamp(-89.999, 89.999));
+    // Le centre de projection est-il géographiquement dans ce pays ? Sert à
+    // rejeter les contours projetés qui l'envelopperaient à tort près d'un
+    // point singulier (antipode stéréographique, pôle conique).
+    // Légers décalages : un test pile sur ±180° (couture des données) est ambigu.
+    let off_seam = |l: f64| wrap_lon(l + 1e-3).clamp(-179.99, 179.99);
+    let center_in_geo = crate::world::poly_contains(poly, off_seam(lon0), lat0);
+    if proj == Projection::Orthographic
+        && !center_in_geo
+        && !poly.rings[0].iter().any(|p| view.proj.forward(p[0] as f64, p[1] as f64, false).is_some())
+    {
+        return; // entièrement sur la face cachée du globe
+    }
+    if fill.is_some() {
+        // Un pays qui contient l'antipode du centre (azimutales) enveloppe tout le bord du
+        // disque : son contour projeté entoure le reste du monde. On remplit alors le disque
+        // privé de ce contour (règle pair-impair), soit exactement la partie du pays visible.
+        let antipode = matches!(proj, Projection::Orthographic | Projection::AzimuthalEqualArea | Projection::Polar)
+            && !center_in_geo
+            && crate::world::poly_contains(poly, off_seam(lon0 + 180.0), -lat0);
+        let band = view.band();
+        let frings: Vec<Vec<(f64, f64)>> = poly.rings.iter().map(|r| frame_pts(view, &ring_f64(r), true)).collect();
+        let shifts: &[f64] = if band.is_some() { &[-360.0, 0.0, 360.0] } else { &[0.0] };
+        for &s in shifts {
+            let mut rings: Vec<Vec<P>> = Vec::new();
+            for (i, r) in frings.iter().enumerate() {
+                let shifted: Vec<(f64, f64)> = r.iter().map(|p| (p.0 + s, p.1)).collect();
+                let ring = match band {
+                    Some(b) => {
+                        let (lo, hi) = (b - 180.0, b + 180.0);
+                        let mn = shifted.iter().fold(f64::MAX, |a, p| a.min(p.0));
+                        let mx = shifted.iter().fold(f64::MIN, |a, p| a.max(p.0));
+                        if mx < lo || mn > hi { Vec::new() } else { clip_band(&shifted, lo, hi) }
+                    }
+                    None => shifted,
+                };
+                let pts = if ring.len() >= 3 { project_ring(view, &ring, center_in_geo) } else { Vec::new() };
+                if pts.len() < 3 {
+                    if i == 0 {
+                        break;
+                    }
                     continue;
                 }
+                if i == 0 && !antipode && !bbox_hits_rect(bbox(&pts), view.frame, 40.0) {
+                    break;
+                }
+                rings.push(pts);
             }
-            out.push(Prim::Path { rings, closed: true, fill, stroke });
+            if !rings.is_empty() {
+                if antipode {
+                    match sphere_outline(view) {
+                        Some(limb) => rings.insert(0, limb),
+                        None => continue,
+                    }
+                }
+                out.push(Prim::Path { rings, closed: true, fill, stroke: None });
+            }
         }
+    }
+    if let Some(st) = stroke {
+        let mut runs = Vec::new();
+        for r in &poly.rings {
+            outline_runs(view, r, true, &mut runs);
+        }
+        if !runs.is_empty() {
+            out.push(Prim::Path { rings: runs, closed: false, fill: None, stroke: Some(st) });
+        }
+    }
+}
+
+/// Arête artificielle des données : arête rejoignant un pôle (bas de l'Antarctique) ou
+/// arête le long de l'antiméridien (pays découpés à ±180°). Jamais tracée en contour.
+fn artificial_edge(a: [f32; 2], b: [f32; 2]) -> bool {
+    a[1].abs() >= 89.99 || b[1].abs() >= 89.99 || (a[0].abs() >= 179.99 && b[0].abs() >= 179.99 && a[0].signum() == b[0].signum())
+}
+
+/// Contour (fermé) ou ligne (ouverte) -> tronçons tracés, sans arête artificielle, coupés
+/// proprement à la bande et interrompus sur la face cachée du globe.
+fn outline_runs(view: &View, r: &Ring, closed: bool, out: &mut Vec<Vec<P>>) {
+    let n = r.len();
+    if n < 2 {
+        return;
+    }
+    // Pour un anneau, on démarre juste après une arête artificielle (s'il y en a) afin que
+    // les morceaux ne soient pas coupés arbitrairement au premier sommet.
+    let start = if closed { (0..n).find(|&i| artificial_edge(r[i], r[(i + 1) % n])).map(|i| (i + 1) % n).unwrap_or(0) } else { 0 };
+    let count = if closed { n + 1 } else { n };
+    let mut piece: Vec<(f64, f64)> = Vec::new();
+    for k in 0..count {
+        let p = r[(start + k) % n];
+        if let Some(&(lo, la)) = piece.last() {
+            if artificial_edge([lo as f32, la as f32], p) {
+                polyline_runs(view, &std::mem::take(&mut piece), out);
+            }
+        }
+        if p[1].abs() < 89.99 {
+            piece.push((p[0] as f64, p[1] as f64));
+        }
+    }
+    polyline_runs(view, &piece, out);
+}
+
+/// Ligne géographique ouverte -> tronçons projetés (copies ±360° pour les vues en bande).
+fn polyline_runs(view: &View, pts: &[(f64, f64)], out: &mut Vec<Vec<P>>) {
+    if pts.len() < 2 {
+        return;
+    }
+    let band = view.band();
+    let f = frame_pts(view, pts, false);
+    let shifts: &[f64] = if band.is_some() { &[-360.0, 0.0, 360.0] } else { &[0.0] };
+    let push = |cur: &mut Vec<P>, out: &mut Vec<Vec<P>>| {
+        let r = decimate(std::mem::take(cur), 0.35);
+        if r.len() >= 2 && bbox_hits_rect(bbox(&r), view.frame, 40.0) {
+            out.push(r);
+        }
+    };
+    // Saut maximal entre deux sommets voisins (≤ 2° après densification) : au-delà, la
+    // ligne traverse une singularité (antipode, pôle conique) et ne doit pas être reliée.
+    let max_jump = (view.scale * 0.8) as f32;
+    let jump = |cur: &Vec<P>, q: P| cur.last().is_some_and(|l| (l[0] - q[0]).hypot(l[1] - q[1]) > max_jump);
+    for &s in shifts {
+        let (lo, hi) = band.map(|b| (b - 180.0, b + 180.0)).unwrap_or((f64::MIN, f64::MAX));
+        if band.is_some() {
+            let mn = f.iter().fold(f64::MAX, |a, p| a.min(p.0 + s));
+            let mx = f.iter().fold(f64::MIN, |a, p| a.max(p.0 + s));
+            if mx < lo || mn > hi {
+                continue;
+            }
+        }
+        let mut cur: Vec<P> = Vec::new();
+        let mut prev: Option<(f64, f64, bool)> = None;
+        for &(l, p) in &f {
+            let l = l + s;
+            let inside = l >= lo && l <= hi;
+            if let Some((pl, pp, pin)) = prev {
+                if pin != inside {
+                    // franchissement du bord de la bande : point exact sur le bord
+                    let edge = if l > hi || pl > hi { hi } else { lo };
+                    let t = if (l - pl).abs() > 1e-12 { (edge - pl) / (l - pl) } else { 0.0 };
+                    if let Some(q) = view.project_frame(edge, pp + t * (p - pp), false) {
+                        cur.push(q);
+                    }
+                    if pin {
+                        push(&mut cur, out);
+                    }
+                }
+            }
+            if inside {
+                match view.project_frame(l, p, false) {
+                    Some(q) => {
+                        if jump(&cur, q) {
+                            push(&mut cur, out);
+                        }
+                        cur.push(q)
+                    }
+                    None => push(&mut cur, out),
+                }
+            }
+            prev = Some((l, p, inside));
+        }
+        push(&mut cur, out);
     }
 }
 
 /// Ligne ouverte (fleuve…) : copies ±360° pour les projections bornées, coupée hors de la bande.
 fn line_prims(view: &View, line: &Ring, stroke: Stroke, out: &mut Vec<Prim>) {
-    if line.len() < 2 {
-        return;
-    }
-    let banded = view.params.proj.is_banded();
-    let lon0 = view.params.lon0;
-    let un = unwrap_ring(line, lon0);
-    let shifts: &[f64] = if banded { &[-360.0, 0.0, 360.0] } else { &[0.0] };
-    for &s in shifts {
-        let mut runs: Vec<Vec<P>> = Vec::new();
-        let mut cur: Vec<P> = Vec::new();
-        for &(lo, la) in &un {
-            let lo = lo + s;
-            let in_band = !banded || (lo >= lon0 - 180.0 && lo <= lon0 + 180.0);
-            match if in_band { view.project(lo, la, false) } else { None } {
-                Some(p) => cur.push(p),
-                None => {
-                    if cur.len() >= 2 {
-                        runs.push(std::mem::take(&mut cur));
-                    }
-                    cur.clear();
-                }
-            }
-        }
-        if cur.len() >= 2 {
-            runs.push(cur);
-        }
-        for r in runs {
-            let r = decimate(r, 0.35);
-            if r.len() >= 2 && bbox_hits_rect(bbox(&r), view.frame, 40.0) {
-                out.push(Prim::Path { rings: vec![r], closed: false, fill: None, stroke: Some(stroke) });
-            }
-        }
+    let mut runs = Vec::new();
+    outline_runs(view, line, false, &mut runs);
+    for r in runs {
+        out.push(Prim::Path { rings: vec![r], closed: false, fill: None, stroke: Some(stroke) });
     }
 }
 
@@ -345,6 +660,15 @@ fn sphere_outline(view: &View) -> Option<Vec<P>> {
             lat -= 2.0;
         }
         pts.extend(view.project(hi, -ml, true));
+        Some(pts)
+    } else if proj.is_oblique() {
+        let mut pts = Vec::with_capacity(362);
+        for i in 0..=180 {
+            pts.extend(view.project_frame(-180.0, -90.0 + i as f64, true));
+        }
+        for i in 0..=180 {
+            pts.extend(view.project_frame(180.0, 90.0 - i as f64, true));
+        }
         Some(pts)
     } else if proj == Projection::Orthographic
         || proj == Projection::AzimuthalEqualArea
@@ -395,7 +719,12 @@ fn graticule_runs(view: &View, step: f64) -> Vec<GRun> {
     let mut m = (lo / step).ceil() * step;
     while m <= hi + 1e-9 {
         let mut lat = -ml;
+        let mut prev: Option<(f64, f64)> = None;
         loop {
+            if prev.is_some_and(|q| view.crosses_cut(q, (m, lat))) {
+                flush(&mut runs, &mut cur, true, m, view.frame);
+            }
+            prev = Some((m, lat));
             match view.project(m, lat, false) {
                 Some(p) => cur.push(p),
                 None => flush(&mut runs, &mut cur, true, m, view.frame),
@@ -413,7 +742,12 @@ fn graticule_runs(view: &View, step: f64) -> Vec<GRun> {
     while l <= ml + 1e-9 {
         if l.abs() < 89.99 {
             let mut lon = lo;
+            let mut prev: Option<(f64, f64)> = None;
             loop {
+                if prev.is_some_and(|q| view.crosses_cut(q, (lon, l))) {
+                    flush(&mut runs, &mut cur, false, l, view.frame);
+                }
+                prev = Some((lon, l));
                 match view.project(lon, l, false) {
                     Some(p) => cur.push(p),
                     None => flush(&mut runs, &mut cur, false, l, view.frame),
@@ -456,7 +790,8 @@ pub fn positions(kind: &Kind) -> Vec<&Pos> {
     match kind {
         Kind::Text { pos, .. } | Kind::Point { pos, .. } => vec![pos],
         Kind::Circle { center, .. } => vec![center],
-        Kind::Line { pts, .. } | Kind::Polygon { pts } => pts.iter().collect(),
+        Kind::Line { pts, .. } => pts.iter().collect(),
+        Kind::Polygon { pts, holes } => pts.iter().chain(holes.iter().flatten()).collect(),
         Kind::Rect { a, b } => vec![a, b],
     }
 }
@@ -465,7 +800,8 @@ pub fn positions_mut(kind: &mut Kind) -> Vec<&mut Pos> {
     match kind {
         Kind::Text { pos, .. } | Kind::Point { pos, .. } => vec![pos],
         Kind::Circle { center, .. } => vec![center],
-        Kind::Line { pts, .. } | Kind::Polygon { pts } => pts.iter_mut().collect(),
+        Kind::Line { pts, .. } => pts.iter_mut().collect(),
+        Kind::Polygon { pts, holes } => pts.iter_mut().chain(holes.iter_mut().flatten()).collect(),
         Kind::Rect { a, b } => vec![a, b],
     }
 }
@@ -554,6 +890,9 @@ fn route(view: &View, pts: &[Pos], geodesic: bool) -> Vec<Vec<P>> {
                 }
             }
         }
+        if prev.is_some_and(|q| view.crosses_cut(q, (lo, la))) {
+            flush(cur, runs);
+        }
         if let Some(p) = view.project(lo, la, false) {
             cur.push(p);
         } else {
@@ -633,7 +972,7 @@ pub fn item_shape(view: &View, item: &Item) -> Option<Shape> {
             let (a, b) = (view.pos_to_page(a)?, view.pos_to_page(b)?);
             Shape::Poly(vec![a, [b[0], a[1]], b, [a[0], b[1]]], true)
         }
-        Kind::Polygon { pts } => Shape::Poly(route(view, pts, false).into_iter().flatten().collect(), true),
+        Kind::Polygon { pts, .. } => Shape::Poly(route(view, pts, false).into_iter().flatten().collect(), true),
     })
 }
 
@@ -728,8 +1067,153 @@ fn marker_prims(shape: PointShape, c: P, r: f32, fill: Option<Rgba>, stroke: Opt
     }
 }
 
-fn item_prims(view: &View, it: &Item, mut out: &mut Vec<Prim>) {
-    let stroke = Some(Stroke { color: it.stroke, width: it.width, dashed: it.dashed });
+// ---------------------------------------------------------------- Motifs (hachures, points)
+
+/// Segments de hachure (ou rangées de points) dans des contours pair-impair. Les lignes sont
+/// alignées sur une grille absolue de la page : deux zones voisines de même motif se raccordent.
+fn scan_spans(rings: &[Vec<P>], angle_deg: f32, step: f32, mut f: impl FnMut(f32, f32, f32)) {
+    let (s, c) = angle_deg.to_radians().sin_cos();
+    // d = (c, s) direction des lignes ; n = (-s, c) normale.
+    let mut edges: Vec<(f32, f32, f32, f32)> = Vec::new(); // (t0, a0, t1, a1)
+    let (mut tmin, mut tmax) = (f32::MAX, f32::MIN);
+    for r in rings {
+        let n = r.len();
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            let (p, q) = (r[i], r[(i + 1) % n]);
+            let (tp, tq) = (-s * p[0] + c * p[1], -s * q[0] + c * q[1]);
+            if !(tp.is_finite() && tq.is_finite()) {
+                continue;
+            }
+            edges.push((tp, c * p[0] + s * p[1], tq, c * q[0] + s * q[1]));
+            tmin = tmin.min(tp.min(tq));
+            tmax = tmax.max(tp.max(tq));
+        }
+    }
+    if edges.is_empty() || step <= 0.1 || (tmax - tmin) / step > 20000.0 {
+        return;
+    }
+    edges.sort_by(|a, b| a.0.min(a.2).total_cmp(&b.0.min(b.2)));
+    let mut xs: Vec<f32> = Vec::new();
+    let mut k = (tmin / step).ceil() as i64;
+    while (k as f32) * step <= tmax {
+        let t = k as f32 * step;
+        xs.clear();
+        for e in &edges {
+            if e.0.min(e.2) > t {
+                break;
+            }
+            if (e.0 > t) != (e.2 > t) {
+                xs.push(e.1 + (t - e.0) / (e.2 - e.0) * (e.3 - e.1));
+            }
+        }
+        xs.sort_by(f32::total_cmp);
+        for w in xs.chunks_exact(2) {
+            f(t, w[0], w[1]);
+        }
+        k += 1;
+    }
+}
+
+fn to_page(angle_deg: f32, t: f32, a: f32) -> P {
+    let (s, c) = angle_deg.to_radians().sin_cos();
+    [a * c - t * s, a * s + t * c]
+}
+
+/// Primitives dessinant `pat` dans les contours `rings`, à la couleur `color`.
+pub fn pattern_prims(rings: &[Vec<P>], pat: Pattern, color: Rgba, out: &mut Vec<Prim>) {
+    let lines = |angle: f32, step: f32, out: &mut Vec<Prim>| {
+        let mut segs: Vec<Vec<P>> = Vec::new();
+        scan_spans(rings, angle, step, |t, a0, a1| segs.push(vec![to_page(angle, t, a0), to_page(angle, t, a1)]));
+        if !segs.is_empty() {
+            out.push(Prim::Path { rings: segs, closed: false, fill: None, stroke: Some(Stroke { color, width: 1.3, dashed: false }) });
+        }
+    };
+    let dots = |step: f32, r: f32, out: &mut Vec<Prim>| {
+        scan_spans(rings, 0.0, step, |t, a0, a1| {
+            let off = if ((t / step).round() as i64).rem_euclid(2) == 1 { step / 2.0 } else { 0.0 };
+            let mut j = ((a0 - off) / step).ceil();
+            while j * step + off <= a1 {
+                out.push(Prim::Circle { c: [j * step + off, t], r, fill: Some(color), stroke: None });
+                j += 1.0;
+            }
+        });
+    };
+    match pat {
+        Pattern::Solid => out.push(Prim::Path { rings: rings.to_vec(), closed: true, fill: Some(color), stroke: None }),
+        Pattern::Diag => lines(-45.0, 7.0, out),
+        Pattern::DiagBack => lines(45.0, 7.0, out),
+        Pattern::Cross => {
+            lines(-45.0, 8.0, out);
+            lines(45.0, 8.0, out);
+        }
+        Pattern::Horizontal => lines(0.0, 6.0, out),
+        Pattern::Vertical => lines(90.0, 6.0, out),
+        Pattern::Grid => {
+            lines(0.0, 8.0, out);
+            lines(90.0, 8.0, out);
+        }
+        Pattern::Dots => dots(6.0, 1.3, out),
+        Pattern::DotsLarge => dots(11.0, 2.6, out),
+    }
+}
+
+/// Remplace les remplissages des primitives ajoutées depuis `from` par le motif `pat`.
+fn patternize(out: &mut Vec<Prim>, from: usize, pat: Pattern) {
+    if pat == Pattern::Solid || from >= out.len() {
+        return;
+    }
+    let tail = out.split_off(from);
+    for p in tail {
+        match p {
+            Prim::Path { rings, closed: true, fill: Some(c), stroke } => {
+                pattern_prims(&rings, pat, c, out);
+                if stroke.is_some() {
+                    out.push(Prim::Path { rings, closed: true, fill: None, stroke });
+                }
+            }
+            Prim::Circle { c, r, fill: Some(col), stroke } => {
+                let ring: Vec<P> = (0..64)
+                    .map(|i| {
+                        let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                        [c[0] + r * a.cos(), c[1] + r * a.sin()]
+                    })
+                    .collect();
+                pattern_prims(&[ring], pat, col, out);
+                if stroke.is_some() {
+                    out.push(Prim::Circle { c, r, fill: None, stroke });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+}
+
+/// Le point de page `p` est-il dans le polygone (trous compris, pair-impair) ?
+pub fn polygon_contains(view: &View, item: &Item, p: P) -> bool {
+    let Kind::Polygon { pts, holes } = &item.kind else { return false };
+    let mut inside = pts.is_empty() && view.unproject(p).is_some();
+    for r in std::iter::once(pts).chain(holes.iter()) {
+        let ring: Vec<P> = r.iter().filter_map(|q| view.pos_to_page(q)).collect();
+        if point_in_poly(p, &ring) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn item_prims(view: &View, it: &Item, out: &mut Vec<Prim>) {
+    let from = out.len();
+    item_prims_inner(view, it, out);
+    if matches!(it.kind, Kind::Circle { .. } | Kind::Rect { .. } | Kind::Polygon { .. }) {
+        patternize(out, from, it.pattern);
+    }
+}
+
+fn item_prims_inner(view: &View, it: &Item, mut out: &mut Vec<Prim>) {
+    let stroke = if it.width > 0.0 && it.stroke[3] > 0 { Some(Stroke { color: it.stroke, width: it.width, dashed: it.dashed }) } else { None };
     let fill = if it.fill[3] > 0 { Some(it.fill) } else { None };
     let halo = Some([255, 255, 255, 210]);
     match &it.kind {
@@ -823,16 +1307,36 @@ fn item_prims(view: &View, it: &Item, mut out: &mut Vec<Prim>) {
                 });
             }
         }
-        Kind::Polygon { pts } if pts.iter().all(|p| matches!(p, Pos::Geo { .. })) => {
-            let ring: Ring = pts
-                .iter()
-                .filter_map(|p| match p {
-                    Pos::Geo { lon, lat } => Some([*lon as f32, *lat as f32]),
-                    _ => None,
-                })
-                .collect();
+        Kind::Polygon { pts, holes } if pts.iter().chain(holes.iter().flatten()).all(|p| matches!(p, Pos::Geo { .. })) => {
+            let ring = |pts: &[Pos]| -> Ring {
+                pts.iter()
+                    .filter_map(|p| match p {
+                        Pos::Geo { lon, lat } => Some([*lon as f32, *lat as f32]),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            if pts.is_empty() {
+                // Tout le globe sauf les trous : contour du globe + trous projetés.
+                let Some(fill) = fill else { return };
+                let mut tmp = Vec::new();
+                for h in holes {
+                    poly_prims(view, &Poly { rings: vec![ring(h)] }, Some(fill), None, &mut tmp);
+                }
+                let f = view.frame;
+                let outline = sphere_outline(view).filter(|r| r.len() >= 3).unwrap_or_else(|| vec![[f[0], f[1]], [f[0] + f[2], f[1]], [f[0] + f[2], f[1] + f[3]], [f[0], f[1] + f[3]]]);
+                let mut rings = vec![outline];
+                for p in tmp {
+                    if let Prim::Path { rings: r, closed: true, fill: Some(_), .. } = p {
+                        rings.extend(r);
+                    }
+                }
+                out.push(Prim::Path { rings, closed: true, fill: Some(fill), stroke: None });
+                return;
+            }
+            let rings: Vec<Ring> = std::iter::once(ring(pts)).chain(holes.iter().map(|h| ring(h))).filter(|r| r.len() >= 3).collect();
             // Découpage propre aux bords de la bande (antiméridien), comme pour les pays.
-            poly_prims(view, &Poly { rings: vec![ring] }, fill, stroke, &mut out);
+            poly_prims(view, &Poly { rings }, fill, stroke, &mut out);
         }
         Kind::Rect { .. } | Kind::Polygon { .. } => {
             if let Some(Shape::Poly(pts, _)) = item_shape(view, it) {
@@ -914,8 +1418,13 @@ fn legend(view: &View, doc: &Document, out: &mut Vec<Prim>) {
         out.push(Prim::Text { pos: [o[0] + 12.0, y], text: lg.title.clone(), size: s * 1.1, color: [20, 20, 20, 255], align: HAlign::Left, rot: 0.0, bold: true, italic: false, halo: None });
         y += row;
     }
-    for (c, t) in &lg.entries {
-        out.push(rect_prim([o[0] + 12.0, y - s / 2.0, s * 1.4, s], Some(*c), Some(Stroke { color: [60, 60, 60, 255], width: 0.8, dashed: false })));
+    for (i, (c, t)) in lg.entries.iter().enumerate() {
+        let pat = lg.patterns.get(i).copied().unwrap_or_default();
+        let r = [o[0] + 12.0, y - s / 2.0, s * 1.4, s];
+        let from = out.len();
+        out.push(rect_prim(r, Some(*c), None));
+        patternize(out, from, pat);
+        out.push(rect_prim(r, None, Some(Stroke { color: [60, 60, 60, 255], width: 0.8, dashed: false })));
         out.push(text([o[0] + 12.0 + s * 1.4 + 8.0, y], t, s, [20, 20, 20, 255], HAlign::Left));
         y += row;
     }
@@ -1000,18 +1509,35 @@ pub fn build(doc: &Document, data: &Data) -> Vec<Prim> {
     let runs = if need_runs { graticule_runs(&view, g.step) } else { Vec::new() };
 
     out.push(Prim::ClipBegin(f));
-    match sphere_outline(&view) {
-        Some(ring) if ring.len() >= 3 => out.push(Prim::Path { rings: vec![ring], closed: true, fill: Some(m.ocean), stroke: None }),
-        _ => out.push(rect_prim(f, Some(m.ocean), None)),
-    }
-    let border = if m.border_width > 0.0 { Some(Stroke { color: m.border, width: m.border_width, dashed: false }) } else { None };
-    for c in &world.countries {
-        let fill = m.country_colors.get(&c.iso).copied().or(if m.show_land { Some(m.land) } else { None });
-        for p in &c.polys {
-            poly_prims(&view, p, fill, border, &mut out);
+    let image = m.image.as_ref().and_then(|img| crate::basemap::image_prim(&view, img).map(|p| (img.above, p)));
+    if m.show_base {
+        match sphere_outline(&view) {
+            Some(ring) if ring.len() >= 3 => out.push(Prim::Path { rings: vec![ring], closed: true, fill: Some(m.ocean), stroke: None }),
+            _ => out.push(rect_prim(f, Some(m.ocean), None)),
         }
     }
-    for ls in m.layers.iter().filter(|l| l.enabled) {
+    if let Some((false, p)) = &image {
+        out.push(Prim::Image(p.clone()));
+    }
+    let border = if m.border_width > 0.0 && m.show_base { Some(Stroke { color: m.border, width: m.border_width, dashed: false }) } else { None };
+    for c in &world.countries {
+        let colored = m.country_colors.get(&c.iso).copied();
+        if !m.show_base && colored.is_none() {
+            continue;
+        }
+        let fill = colored.or(if m.show_land { Some(m.land) } else { None });
+        let pat = if colored.is_some() { m.country_patterns.get(&c.iso).copied().unwrap_or_default() } else { Pattern::Solid };
+        for p in &c.polys {
+            if pat != Pattern::Solid && m.show_base && m.show_land {
+                // Motif posé sur la couleur des terres.
+                poly_prims(&view, p, Some(m.land), None, &mut out);
+            }
+            let from = out.len();
+            poly_prims(&view, p, fill, border, &mut out);
+            patternize(&mut out, from, pat);
+        }
+    }
+    for ls in m.layers.iter().filter(|l| l.enabled && m.show_base) {
         let Some(w) = data.layers.get(&ls.id) else { continue };
         let fill = if ls.fill[3] > 0 { Some(ls.fill) } else { None };
         let stroke = if ls.width > 0.0 { Some(Stroke { color: ls.stroke, width: ls.width, dashed: false }) } else { None };
@@ -1031,6 +1557,13 @@ pub fn build(doc: &Document, data: &Data) -> Vec<Prim> {
         for r in &runs {
             out.push(Prim::Path { rings: vec![r.pts.clone()], closed: false, fill: None, stroke: st });
         }
+    }
+    // Aplats posés sous le fond importé (ses traits restent par-dessus).
+    for it in doc.items.iter().filter(|i| i.visible && i.below) {
+        item_prims(&view, it, &mut out);
+    }
+    if let Some((true, p)) = image {
+        out.push(Prim::Image(p));
     }
     if m.capitals.mode != CapMode::Off && !data.capitals.is_empty() {
         let cs = &m.capitals;
@@ -1082,7 +1615,7 @@ pub fn build(doc: &Document, data: &Data) -> Vec<Prim> {
     out.push(Prim::ClipEnd);
 
     // éléments
-    for it in doc.items.iter().filter(|i| i.visible) {
+    for it in doc.items.iter().filter(|i| i.visible && !i.below) {
         let clip = has_geo(&it.kind);
         if clip {
             out.push(Prim::ClipBegin(f));
@@ -1177,6 +1710,8 @@ mod tests {
             fill: [0, 0, 0, 0],
             width: 1.0,
             dashed: false,
+            pattern: Pattern::Solid,
+            below: false,
             kind: Kind::Line {
                 pts: vec![Pos::Geo { lon: 170.0, lat: 0.0 }, Pos::Geo { lon: -170.0, lat: 0.0 }],
                 arrow_start: false,
@@ -1219,6 +1754,8 @@ mod tests {
             fill: [0, 0, 0, 0],
             width: 1.0,
             dashed: false,
+            pattern: Pattern::Solid,
+            below: false,
             kind: Kind::Line {
                 pts: vec![
                     Pos::Geo { lon: -20.0, lat: 0.0 },
@@ -1236,6 +1773,33 @@ mod tests {
         }, false);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].len(), 2);
+    }
+
+    #[test]
+    fn conformal_projections_have_no_huge_country_fills() {
+        let data = Data::embedded_only();
+        for proj in [Projection::Stereographic, Projection::LambertConic] {
+            for (clon, clat) in [(10.0, 30.0), (-60.0, 0.0), (170.0, 0.0), (-60.0, -60.0)] {
+                let mut d = Document::default();
+                d.map.proj = proj;
+                d.map.center_lon = clon;
+                d.map.center_lat = clat;
+                let v = View::new(&d);
+                let center = v.xy_to_page(0.0, 0.0);
+                let max_r = CONFORMAL_CLIP_RADIUS * v.scale * 1.01;
+                for p in build(&d, &data) {
+                    if let Prim::Path { rings, closed: true, fill: Some(c), .. } = p {
+                        if c != [238, 232, 213, 255] {
+                            continue; // remplissage des pays uniquement
+                        }
+                        for q in rings.iter().flatten() {
+                            let r = ((q[0] as f64 - center[0] as f64).hypot(q[1] as f64 - center[1] as f64));
+                            assert!(r <= max_r, "{proj:?} centre {clon},{clat} : sommet à {r:.0} px (> {max_r:.0})");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1275,11 +1839,12 @@ pub enum HandleKind {
 
 pub fn handles(view: &View, item: &Item) -> Vec<(P, HandleKind)> {
     match &item.kind {
-        Kind::Line { pts, .. } | Kind::Polygon { pts } => pts
+        Kind::Line { pts, .. } | Kind::Polygon { pts, .. } if pts.len() <= 80 => pts
             .iter()
             .enumerate()
             .filter_map(|(i, p)| view.pos_to_page(p).map(|q| (q, HandleKind::Vertex(i))))
             .collect(),
+        Kind::Line { .. } | Kind::Polygon { .. } => vec![],
         Kind::Rect { a, b } => {
             let (Some(a), Some(b)) = (view.pos_to_page(a), view.pos_to_page(b)) else { return vec![] };
             vec![(a, HandleKind::Corner(0)), ([b[0], a[1]], HandleKind::Corner(1)), (b, HandleKind::Corner(2)), ([a[0], b[1]], HandleKind::Corner(3))]
@@ -1314,7 +1879,7 @@ pub fn apply_handle(view: &View, orig: &Item, kind: HandleKind, cur: P) -> Item 
         _ => None,
     };
     match (&mut it.kind, kind) {
-        (Kind::Line { pts, .. } | Kind::Polygon { pts }, HandleKind::Vertex(i)) => {
+        (Kind::Line { pts, .. } | Kind::Polygon { pts, .. }, HandleKind::Vertex(i)) => {
             if let Some(p) = pts.get(i) {
                 let np = rebuild_pos(view, p, cur);
                 pts[i] = np;
@@ -1378,7 +1943,7 @@ mod handle_tests {
     fn resizing_does_not_move_the_item() {
         let d = Document::default();
         let v = View::new(&d);
-        let line = Item { id: 1, name: "f".into(), visible: true, stroke: [0; 4], fill: [0; 4], width: 3.0, dashed: false, kind: Kind::Line { pts: vec![pg(100.0, 100.0), pg(300.0, 200.0)], arrow_start: false, arrow_end: true, geodesic: false } };
+        let line = Item { id: 1, name: "f".into(), visible: true, stroke: [0; 4], fill: [0; 4], width: 3.0, dashed: false, pattern: Pattern::Solid, below: false, kind: Kind::Line { pts: vec![pg(100.0, 100.0), pg(300.0, 200.0)], arrow_start: false, arrow_end: true, geodesic: false } };
         let hs = handles(&v, &line);
         assert_eq!(hs.len(), 2);
         let out = apply_handle(&v, &line, HandleKind::Vertex(1), [400.0, 250.0]);
